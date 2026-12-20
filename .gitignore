@@ -12,3 +12,6 @@ tools/ffmpeg/
 export/
 *.vproj
 .claude/settings.local.json
+# programas externos que descarga Instalar.bat
+tools/deepfilter/
+tools/gyroflow/

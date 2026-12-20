@@ -2,7 +2,8 @@
 # Uso: doble clic en Instalar.bat, o:
 #   powershell -ExecutionPolicy Bypass -File scripts\instalar.ps1        (pregunta antes de instalar programas)
 #   powershell -ExecutionPolicy Bypass -File scripts\instalar.ps1 -Si    (sin preguntas: para IAs y scripts)
-param([switch]$Si, [switch]$SinModelo)
+#   -SinModelo: no baja Whisper · -SinExtras: no baja DeepFilterNet (voz limpia) ni Gyroflow (estabilización)
+param([switch]$Si, [switch]$SinModelo, [switch]$SinExtras)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -69,13 +70,50 @@ else {
   Ok 'descargado'
 }
 
-# 5. Compilar
+# 5. Herramientas extra (opcionales: si fallan, el editor funciona igual con alternativas más simples)
+Paso 'Voz limpia (DeepFilterNet, 27 MB) y estabilización con giroscopio (Gyroflow, 84 MB)'
+$df = Join-Path $root 'tools\deepfilter\deep-filter.exe'
+$gf = Join-Path $root 'tools\gyroflow\Gyroflow.exe'
+if ($SinExtras) { Aviso 'omitidas (-SinExtras): se usarán RNNoise y deshake' }
+else {
+  if (Test-Path $df) { Ok 'DeepFilterNet ya descargado' }
+  else {
+    try {
+      New-Item -ItemType Directory -Force (Split-Path $df) | Out-Null
+      curl.exe -L --fail --progress-bar -o "$df.part" 'https://github.com/Rikorose/DeepFilterNet/releases/download/v0.5.6/deep-filter-0.5.6-x86_64-pc-windows-msvc.exe'
+      if ($LASTEXITCODE -ne 0) { throw 'descarga fallida' }
+      Move-Item -Force "$df.part" $df
+      Ok 'DeepFilterNet'
+    } catch { Aviso "No se pudo descargar DeepFilterNet ($_): la voz limpia usará RNNoise." }
+  }
+  if (Test-Path $gf) { Ok 'Gyroflow ya descargado' }
+  else {
+    try {
+      $zip = Join-Path $env:TEMP 'gyroflow-editor.zip'
+      curl.exe -L --fail --progress-bar -o $zip 'https://github.com/gyroflow/gyroflow/releases/download/v1.7.1/Gyroflow-windows64.zip'
+      if ($LASTEXITCODE -ne 0) { throw 'descarga fallida' }
+      $tmp = Join-Path $env:TEMP 'gyroflow-editor'
+      if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+      Expand-Archive -Path $zip -DestinationPath $tmp -Force
+      $exe = Get-ChildItem $tmp -Recurse -Filter 'Gyroflow.exe' | Select-Object -First 1
+      if (-not $exe) { throw 'el zip no trae Gyroflow.exe' }
+      $dest = Split-Path $gf
+      if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+      Move-Item $exe.DirectoryName $dest
+      Remove-Item -Force $zip
+      if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+      Ok 'Gyroflow'
+    } catch { Aviso "No se pudo instalar Gyroflow ($_): la estabilización usará deshake." }
+  }
+}
+
+# 6. Compilar
 Paso 'Compilando'
 npm run build --silent
 if ($LASTEXITCODE -ne 0) { throw 'La compilación ha fallado' }
 Ok 'app y CLI compiladas'
 
-# 6. Comprobación final
+# 7. Comprobación final
 Paso 'Comprobación'
 node out/cli/index.mjs doctor
 if (-not (Tiene python) -and -not (Tiene py)) { Aviso 'Python no está: solo hace falta para los metadatos de vídeo 360 nativo (YouTube 360).' }

@@ -170,6 +170,7 @@ export function clipChannels(c: Clip, outputId: string): Channels {
         break
     }
   }
+  if (c.autoZoom?.length) ch.scale.push({ kind: 'keys', keys: c.autoZoom })
   const lp = c.anim.loop
   const I = lp.intensity
   switch (lp.type) {

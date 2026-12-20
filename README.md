@@ -11,6 +11,10 @@ Además, **una IA puede editar por ti**: el editor tiene una línea de comandos 
 - Cortes, recortes, velocidad, transiciones, textos con animación, efectos de color, LUTs.
 - **Subtítulos automáticos** en local con Whisper, con estilos tipo TikTok (karaoke, palabra a palabra…). Nada se sube a internet.
 - Quitar silencios, detectar cambios de plano, reducir ruido, normalizar volumen, bajar la música cuando se habla.
+- **Voz limpia**: quita viento, mar y motor con IA (DeepFilterNet), en local.
+- **Estabilización con giroscopio** (Gyroflow) para cámaras de acción y móviles, o midiendo la imagen si el vídeo no trae datos del sensor.
+- **Zoom automático** en los cortes, para que los saltos al quitar silencios parezcan hechos a propósito. Se pone y se quita con un interruptor.
+- **Cortar al ritmo de la música**: detecta el tempo y ajusta los cortes a los golpes.
 - **Auto-reencuadre** siguiendo la cara para pasar un vídeo horizontal a vertical.
 - **360**: reencuadrar a vídeo plano con movimientos de cámara, planeta pequeño, o exportar 360 nativo para YouTube.
 - Exporta H.264, HEVC, ProRes, AV1, WebM y GIF. Usa la GPU NVIDIA si puede.
@@ -25,7 +29,8 @@ Además, **una IA puede editar por ti**: el editor tiene una línea de comandos 
    - Node.js;
    - FFmpeg;
    - las dependencias;
-   - el modelo de subtítulos (550 MB).
+   - el modelo de subtítulos (550 MB);
+   - DeepFilterNet (voz limpia, 27 MB) y Gyroflow (estabilización, 84 MB). Son opcionales: si no se bajan, el editor usa alternativas más simples.
 
    La primera vez tarda unos minutos.
 3. Doble clic en **`Abrir Editor.bat`**.
@@ -59,6 +64,16 @@ Luego pídele cosas normales: *«quítale los silencios a este vídeo, ponle sub
    - **Herramientas → Auto-reencuadre** sigue la cara automáticamente.
 7. **Exportar**: marca los formatos y elige la calidad. Puedes cerrar el diálogo y seguir editando mientras exporta.
 
+## Herramientas rápidas
+
+- **Zoom automático**: sin nada seleccionado, en el panel derecho (Proyecto). Actívalo y elige cuánto acerca. Alterna encuadre normal y acercado en cada corte de la pista de vídeo principal. Con "También cada" cambia también dentro de los clips largos. No toca los clips: lo apagas y todo vuelve a estar como antes.
+- **Voz limpia** (viento, mar, motor): selecciona el clip → Audio → **Voz limpia**. "Intensidad" baja deja algo de ambiente. Se aplica al exportar; la primera vez tarda un poco y luego queda en caché. "Reducir ruido suave" es la opción rápida de antes, para ruidos ligeros.
+- **Estabilizar**: selecciona el clip → Color y efectos → **Estabilizar**:
+  - *Básica* es el deshake de FFmpeg.
+  - *Giroscopio* usa Gyroflow con los datos del sensor de la cámara (GoPro, DJI, Insta360 de una lente, Sony, móviles con app de registro…). Si el vídeo no los trae, mide el movimiento con la imagen.
+  - Se aplica al exportar y la copia estabilizada queda en caché. Con 360 no funciona: estabiliza en Insta360 Studio (FlowState).
+- **Cortar al ritmo**: pon la música en una pista de audio, selecciónala → Ritmo → **Detectar ritmo**. Salen marcas amarillas en cada golpe. Elige cada cuántos golpes cortar y pulsa **Ajustar cortes al ritmo**: los clips de la pista principal se colocan seguidos y cada corte cae en un golpe. Los vídeos solo se acortan (nunca se inventa metraje); las fotos se alargan o acortan al golpe más cercano. Ctrl+Z lo deshace.
+
 ## Atajos
 
 | Tecla | Acción |
@@ -84,7 +99,7 @@ El botón del ojo con marco, **Comprobar**, renderiza ese fotograma con FFmpeg p
 
 ## Insta360
 
-- **Recomendado**: exporta de Insta360 Studio a MP4 equirectangular. Es el mejor cosido y estabilización (FlowState).
+- **Recomendado**: exporta de Insta360 Studio a MP4 equirectangular. Es el mejor cosido y estabilización (FlowState). Gyroflow no estabiliza vídeo 360.
 - **Experimental**: importar `.insv`/`.insp` directamente. El editor cose las dos lentes con FFmpeg, sin estabilizar. Si ves la costura, ajusta "FOV lente" o "Intercambiar lentes" en el inspector.
 - Un clip 360 puede usarse de dos formas:
   - **Reencuadrado** a vídeo plano, con yaw/pitch/FOV animables por keyframes: el típico vídeo de "cámara invisible". También hay modos planeta pequeño y túnel.
@@ -127,6 +142,7 @@ Comandos útiles también para ti (en PowerShell, desde esta carpeta):
 .\editor.cmd help
 .\editor.cmd transcribe "C:\ruta\video.mp4"
 .\editor.cmd silences "C:\ruta\video.mp4"
+.\editor.cmd beats "C:\ruta\musica.mp3"
 .\editor.cmd render receta.json
 ```
 
@@ -136,7 +152,8 @@ Guía para IAs: `AGENTS.md`. Formato de receta: `docs/RECETAS.md`.
 
 - Proyecto: `.vproj` (JSON).
 - Hay autoguardado cada 30 s y al cerrar. Al abrir, ofrece recuperar.
-- Caché de proxies: `%APPDATA%\editor-video\cache`. Se puede borrar; se regenera sola.
+- Caché de proxies, voz limpia y vídeos estabilizados: `%APPDATA%\editor-video\cache`. Se puede borrar; se regenera sola.
+- DeepFilterNet y Gyroflow se guardan en `tools\deepfilter` y `tools\gyroflow`.
 
 ## Desarrollo
 
@@ -174,5 +191,7 @@ El código de este proyecto es MIT (ver [LICENSE](LICENSE)). Usa software libre 
 - [whisper.cpp](https://github.com/ggerganov/whisper.cpp) (MIT) para la transcripción;
 - [MediaPipe](https://github.com/google-ai-edge/mediapipe) (Apache 2.0) para detectar caras;
 - [RNNoise](https://github.com/xiph/rnnoise) (BSD) para reducir ruido;
+- [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) (MIT / Apache 2.0) para la voz limpia (se descarga aparte);
+- [Gyroflow](https://github.com/gyroflow/gyroflow) (GPL-3.0) para la estabilización con giroscopio (programa aparte, se descarga al instalar y se usa por línea de comandos);
 - [spatial-media](https://github.com/google/spatial-media) (Apache 2.0) para los metadatos 360;
 - fuentes de Google Fonts (SIL Open Font License): Montserrat, Anton, Bebas Neue, Poppins.

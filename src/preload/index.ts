@@ -22,6 +22,7 @@ const api = {
   transcribe: (project: unknown, clipIds: string[] | null, lang: string) => invoke('ai:transcribe', project, clipIds, lang),
   silences: (file: string, from: number, to: number, db: number, minDur: number) => invoke('ai:silences', file, from, to, db, minDur),
   scenes: (file: string, from: number, to: number, th: number) => invoke('ai:scenes', file, from, to, th),
+  beats: (file: string) => invoke('ai:beats', file),
   luts: () => invoke('luts:list'),
   importLuts: () => invoke('luts:import'),
   reveal: (p: string) => invoke('shell:reveal', p),

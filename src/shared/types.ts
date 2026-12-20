@@ -60,6 +60,8 @@ export interface Effects {
   lut?: string // ruta a .cube
   lutName?: string
   stabilize: boolean
+  /** Estabilización con giroscopio (Gyroflow): 0 o ausente = no; 0.05..1 = suavidad. Solo en export. */
+  gyro?: number
   blurFill: boolean // fondo desenfocado detrás (para vídeos horizontales en lienzo vertical)
 }
 
@@ -68,6 +70,8 @@ export interface AudioSettings {
   fadeIn: number
   fadeOut: number
   denoise: boolean
+  /** Voz limpia con DeepFilterNet (viento, mar, motor): 0 o ausente = no; 0.1..1 = intensidad. Solo en export. */
+  cleanVoice?: number
   muted: boolean
 }
 
@@ -132,6 +136,8 @@ export interface Clip {
   text?: TextData
   label?: string
   color?: string
+  /** Calculado por withAutoZoom() al dibujar/exportar (factor de escala extra). No se edita a mano. */
+  autoZoom?: Keyframe[]
 }
 
 export type TrackKind = 'video' | 'audio' | 'text'
@@ -167,6 +173,9 @@ export interface Asset {
   waveform?: string // ruta a JSON de picos
   status: 'ready' | 'processing' | 'error'
   error?: string
+  /** Golpes de ritmo detectados (segundos de la fuente) y tempo, para cortar al ritmo. */
+  beats?: number[]
+  bpm?: number
 }
 
 export interface Word {
@@ -226,6 +235,14 @@ export interface ProjectAudio {
   duckAmount: number // 0..1
 }
 
+/** Zoom automático: alterna encuadre normal / acercado en cada corte (y cada `every` s si se indica). */
+export interface AutoZoom {
+  enabled: boolean
+  amount: number // 0.05..0.5 (0.12 = 12 % más cerca)
+  every: number // 0 = solo en los cortes; si no, también cada N segundos dentro de un clip largo
+  smooth: boolean // false = salto seco (estilo TikTok); true = acercamiento suave dentro del clip
+}
+
 export interface Project {
   version: 1
   id: string
@@ -237,6 +254,7 @@ export interface Project {
   assets: Asset[]
   subtitles: Subtitles
   audio: ProjectAudio
+  autoZoom?: AutoZoom
   brand?: { watermark?: string; watermarkOpacity: number }
 }
 

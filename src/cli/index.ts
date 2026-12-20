@@ -10,11 +10,13 @@ import { EXPORT_PRESETS, OUTPUT_PRESETS, newMediaClip, newProject } from '../sha
 import { buildFrame, fpath, projectDuration } from '../shared/builder'
 import { parseSrt } from '../shared/ass'
 import { RecipeError, compileRecipe, describeProject, keepFromSilences, type Recipe, type SilenceOpts } from '../shared/recipe'
-import { configurePaths, fontsDir, jobsDir, rnnoiseModel, whisperModel, appRoot } from '../main/paths'
+import { configurePaths, deepFilterBin, fontsDir, gyroflowBin, jobsDir, rnnoiseModel, whisperModel, appRoot } from '../main/paths'
 import { checkEnv, ffmpegDir, run, setFfmpegDir } from '../main/ffmpeg'
 import { probeAsset, processAsset } from '../main/media'
-import { detectScenes, detectSilences, transcribe } from '../main/ai'
+import { detectBeats, detectScenes, detectSilences, transcribe } from '../main/ai'
+import { beatGrid } from '../shared/beats'
 import { exportProject, setJobsNvenc } from '../main/jobs'
+import { prepareSources } from '../main/prepare'
 
 // ------------------------------------------------------------ arranque
 
@@ -136,9 +138,22 @@ async function loadRecipe(file: string, opts: { transcribe: boolean }): Promise<
     log(`clips[${i}]: ${sil.length} silencios → ${c.keep.length} tramos`)
   }
 
+  // cortar al ritmo: golpes de la música
+  const beats = new Map<string, number[]>()
+  if (r.cutToBeat) {
+    const mi = typeof r.cutToBeat === 'object' ? r.cutToBeat.music ?? 0 : 0
+    const src = r.audio?.[mi]?.src
+    const a = src ? assets.get(res(src)) : undefined
+    if (a) {
+      const b = await detectBeats(a.path)
+      beats.set(a.path, b.beats)
+      log(`${basename(a.path)}: ${b.bpm} BPM, ${b.beats.length} golpes`)
+    }
+  }
+
   let compiled
   try {
-    compiled = compileRecipe(r, { assets, resolve: res })
+    compiled = compileRecipe(r, { assets, resolve: res, beats })
   } catch (e) {
     if (e instanceof RecipeError) fail(e.message)
     throw e
@@ -166,9 +181,11 @@ const buildEnv = (jobId: string) => ({ tmpDir: jobsDir(), fontsDir: fontsDir(), 
 async function renderFrames(p: Project, outputId: string, times: number[], dir: string, prefix: string): Promise<string[]> {
   mkdirSync(dir, { recursive: true })
   const files: string[] = []
+  // usa el vídeo estabilizado si ya está en caché (no lanza Gyroflow para un fotograma)
+  const prep = await prepareSources(structuredClone(p), { cachedOnly: true })
   for (const t of times) {
     const f = join(dir, `${prefix}_${outputId}_${t.toFixed(2).replace('.', '_')}.png`)
-    const b = buildFrame(p, outputId, t, f, buildEnv(`frame_${Date.now()}`))
+    const b = buildFrame(p, outputId, t, f, { ...buildEnv(`frame_${Date.now()}`), sources: { video: prep.video } })
     for (const sf of b.files) writeFileSync(sf.path, sf.content, 'utf8')
     const r = await run('ffmpeg', b.args)
     if (r.code !== 0) throw new Error(`fotograma t=${t}: ${r.stderr.split('\n').filter((l) => /error|invalid/i.test(l)).slice(-3).join(' ')}`)
@@ -211,6 +228,8 @@ const HELP = `Editor de vídeo · CLI (para IAs y scripts). Tiempos en segundos 
   silences <vídeo> [--db -35] [--min 0.5] [--pad 0.12]
                                  Silencios y tramos con voz (para "keep").
   scenes <vídeo> [--threshold 0.3]  Cambios de plano.
+  beats <música> [--every 1] [--from a --to b]
+                                 Tempo (BPM) y golpes de ritmo (para "cutToBeat" o para cortar a mano).
   build <receta.json> [--out proyecto.vproj] [--no-subs]
                                  Compila la receta (sondea, quita silencios, transcribe) y guarda el proyecto.
   describe <receta.json|proyecto.vproj>   Resumen legible del montaje (pistas, clips, tiempos).
@@ -246,6 +265,8 @@ async function main() {
         filtrosQueFaltan: env.missing.length ? env.missing : 'ninguno',
         gpu: env.nvenc ? 'NVENC disponible' : `solo CPU (${env.nvencError || 'sin NVENC'})`,
         whisper: existsSync(whisperModel()) ? 'ok' : `falta ${whisperModel()}`,
+        vozLimpia: existsSync(deepFilterBin()) ? 'DeepFilterNet ok' : 'falta DeepFilterNet (Instalar.bat); se usará RNNoise',
+        giroscopio: existsSync(gyroflowBin()) ? 'Gyroflow ok' : 'falta Gyroflow (Instalar.bat); se usará deshake',
         fuentes: fontsDir(),
         raiz: appRoot(),
         salidas: OUTPUT_PRESETS.map((o) => `${o.id} (${o.width}x${o.height}${o.kind === '360' ? ', 360' : ''})`),
@@ -325,6 +346,20 @@ async function main() {
       const a = await probe(file)
       const times = (await detectScenes(a.path, 0, a.duration, num('threshold', 0.3))).map((t) => Number(t.toFixed(2)))
       return out({ cuts: times }, `Cambios de plano: ${times.join(', ') || 'ninguno'}`)
+    }
+
+    case 'beats': {
+      const file = pos[0] ?? fail('uso: beats <música>')
+      const a = await probe(file)
+      if (!a.hasAudio) fail('el archivo no tiene audio')
+      const from = num('from', 0)
+      const to = Math.min(num('to', a.duration), a.duration)
+      const r = await detectBeats(a.path, from, to)
+      const grid = beatGrid(r.beats, num('every', 1))
+      const res = { bpm: r.bpm, beatSeconds: r.bpm ? Number((60 / r.bpm).toFixed(3)) : 0, count: grid.length, beats: grid }
+      return out(res, r.beats.length
+        ? `Tempo: ${r.bpm} BPM (un golpe cada ${res.beatSeconds} s)\nGolpes${num('every', 1) > 1 ? ` (1 de cada ${num('every', 1)})` : ''}: ${grid.map(f2).join(', ')}`
+        : 'No se encontró ritmo (¿música sin percusión?)')
     }
 
     case 'build': {

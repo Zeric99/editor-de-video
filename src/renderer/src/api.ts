@@ -8,6 +8,8 @@ export interface Env {
   missing: string[]
   whisper: boolean
   rnnoise: boolean
+  deepFilter: boolean
+  gyroflow: boolean
   fontsDir: string
   modelsDir: string
   faceModel: boolean
@@ -35,6 +37,7 @@ interface Api {
   transcribe(project: Project, clipIds: string[] | null, lang: string): Promise<Cue[]>
   silences(file: string, from: number, to: number, db: number, minDur: number): Promise<{ start: number; end: number }[]>
   scenes(file: string, from: number, to: number, th: number): Promise<number[]>
+  beats(file: string): Promise<{ bpm: number; beats: number[] }>
   luts(): Promise<{ name: string; path: string }[]>
   importLuts(): Promise<number>
   reveal(p: string): Promise<void>

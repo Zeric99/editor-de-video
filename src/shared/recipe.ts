@@ -11,6 +11,8 @@ import {
 } from './defaults'
 import { clipDuration, clipEnd } from './anim'
 import { sortClips } from './ops'
+import { AUTOZOOM_DEFAULT } from './autozoom'
+import { beatGrid, snapEnd } from './beats'
 
 // ---------------------------------------------------------------- tipos de la receta
 
@@ -39,6 +41,10 @@ export interface RecipeClip extends RecipeTransform {
   volume?: number
   mute?: boolean
   denoise?: boolean
+  /** Voz limpia con DeepFilterNet (viento, mar, motor). true = 1 (máximo); 0.1..1 = intensidad. */
+  cleanVoice?: boolean | number
+  /** false = este clip no se ajusta al ritmo con cutToBeat. */
+  beat?: boolean
   fadeIn?: number // audio
   fadeOut?: number
   transition?: TransitionType | { type: TransitionType; duration?: number } // transición de entrada desde el clip anterior
@@ -109,6 +115,12 @@ export interface RecipeExport {
   presets?: Record<string, string> // preset por salida
 }
 
+export interface CutToBeat {
+  every?: number // cortar cada N golpes (1 = en cada golpe; 2, 4 = cada compás...)
+  offset?: number // empezar a contar en el golpe N
+  music?: number // índice en "audio" de la música que marca el ritmo (0 por defecto)
+}
+
 export interface Recipe {
   name?: string
   fps?: number
@@ -121,6 +133,10 @@ export interface Recipe {
   normalize?: boolean
   ducking?: boolean | number
   cutSilences?: boolean | SilenceOpts // para todos los clips principales
+  /** Zoom automático en los cortes (se puede quitar luego en el editor). */
+  autoZoom?: boolean | { amount?: number; every?: number; smooth?: boolean }
+  /** Ajustar la duración de los clips principales para que cada corte caiga en un golpe de la música. */
+  cutToBeat?: boolean | CutToBeat
   export?: RecipeExport
 }
 
@@ -192,7 +208,7 @@ const ANIM_IN_IDS = ANIM_IN.map((a) => a.id)
 const LOOP_IDS = ANIM_LOOP.map((a) => a.id)
 const TEXT_ANIM_IDS = TEXT_ANIMS.map((a) => a.id)
 const FONT_NAMES = FONTS.map((f) => f.name)
-const EFFECT_KEYS = ['brightness', 'contrast', 'saturation', 'temperature', 'vignette', 'blur', 'sharpen', 'grayscale', 'flipH', 'flipV', 'lut', 'stabilize', 'blurFill']
+const EFFECT_KEYS = ['brightness', 'contrast', 'saturation', 'temperature', 'vignette', 'blur', 'sharpen', 'grayscale', 'flipH', 'flipV', 'lut', 'stabilize', 'gyro', 'blurFill']
 
 function animSpec(v: RecipeClip['animIn'], where: string, errs: string[]) {
   if (v === undefined) return undefined
@@ -207,6 +223,8 @@ export interface CompileInput {
   /** Medios ya sondeados, por ruta absoluta (la CLI resuelve rutas relativas a la carpeta de la receta). */
   assets: Map<string, Asset>
   resolve: (src: string) => string
+  /** Golpes de ritmo (segundos de la fuente) por ruta absoluta, para cutToBeat (los detecta la CLI). */
+  beats?: Map<string, number[]>
 }
 
 export interface CompileResult {
@@ -270,11 +288,26 @@ export function compileRecipe(r: Recipe, input: CompileInput): CompileResult {
       for (const k of Object.keys(rc.effects)) if (!EFFECT_KEYS.includes(k)) errs.push(`${where}.effects.${k}: desconocido. Opciones: ${EFFECT_KEYS.join(', ')}`)
       c.effects = { ...c.effects, ...rc.effects }
       if (rc.effects.lut) c.effects.lut = input.resolve(rc.effects.lut)
+      const g = rc.effects.gyro as unknown
+      if (g !== undefined) {
+        if (g === true) c.effects.gyro = 0.5
+        else if (g === false || g === 0) delete c.effects.gyro
+        else if (typeof g === 'number' && g > 0 && g <= 1) c.effects.gyro = g
+        else errs.push(`${where}.effects.gyro: true o un número de 0.05 a 1 (suavidad)`)
+        if (c.effects.gyro && (a.is360 || a.raw360)) warnings.push(`${where}.effects.gyro: "${a.name}" es 360; Gyroflow no lo admite (exporta con FlowState desde Insta360 Studio)`)
+        if (c.effects.gyro && a.kind !== 'video') errs.push(`${where}.effects.gyro: solo para vídeos`)
+      }
     }
     if (rc.crop) c.crop = { ...c.crop, ...rc.crop }
     if (rc.volume !== undefined) c.audio.volume = rc.volume
     if (rc.mute !== undefined) c.audio.muted = rc.mute || !a.hasAudio
     if (rc.denoise) c.audio.denoise = true
+    if (rc.cleanVoice !== undefined && rc.cleanVoice !== false) {
+      const v = rc.cleanVoice === true ? 1 : rc.cleanVoice
+      if (typeof v !== 'number' || !(v > 0 && v <= 1)) errs.push(`${where}.cleanVoice: true o un número de 0.1 a 1`)
+      else if (!a.hasAudio) warnings.push(`${where}.cleanVoice: "${a.name}" no tiene audio`)
+      else c.audio.cleanVoice = v
+    }
     if (rc.fadeIn) c.audio.fadeIn = rc.fadeIn
     if (rc.fadeOut) c.audio.fadeOut = rc.fadeOut
     const ai = animSpec(rc.animIn, `${where}.animIn`, errs)
@@ -315,6 +348,36 @@ export function compileRecipe(r: Recipe, input: CompileInput): CompileResult {
     }
     if (tout - tin < 0.04) errs.push(`${where}: duración demasiado corta (in=${tin}, out=${tout})`)
     return { tin, tout }
+  }
+
+  // ---- rejilla de ritmo (cutToBeat): golpes de la música en tiempo del vídeo
+  let grid: number[] | null = null
+  if (r.cutToBeat) {
+    const o: CutToBeat = typeof r.cutToBeat === 'object' ? r.cutToBeat : {}
+    const mi = o.music ?? 0
+    const ra = r.audio?.[mi]
+    if (!ra?.src) errs.push(`cutToBeat: hace falta la música en "audio"[${mi}] (cutToBeat.music = índice de la pista)`)
+    else {
+      const path = input.resolve(ra.src)
+      const a = input.assets.get(path)
+      const bs = input.beats?.get(path)
+      if (a && !bs?.length) errs.push(`cutToBeat: no se encontró ritmo en "${ra.src}" (¿tiene percusión?). Comprueba con: editor beats "${ra.src}"`)
+      else if (a && bs) {
+        let at = 0
+        if (typeof ra.at === 'object') warnings.push('cutToBeat: la música debe empezar en un tiempo fijo ("at": segundos); se usa 0')
+        else at = parseTime(ra.at, `audio[${mi}].at`, errs) ?? 0
+        const tin = parseTime(ra.in, `audio[${mi}].in`, errs) ?? 0
+        const dur = parseTime(ra.dur, `audio[${mi}].dur`, errs)
+        const tout = Math.min(a.duration, parseTime(ra.out, `audio[${mi}].out`, errs) ?? (dur !== undefined ? tin + dur : a.duration))
+        const L = tout - tin
+        const tl: number[] = []
+        for (let k = 0; L > 0.5 && k < (ra.loop ? Math.ceil(7200 / L) : 1); k++) {
+          for (const b of bs) if (b >= tin && b < tout) tl.push(at + k * L + (b - tin))
+        }
+        grid = beatGrid(tl, o.every ?? 1, o.offset ?? 0)
+        if (grid.length < 2) warnings.push('cutToBeat: la música tiene muy pocos golpes en ese tramo')
+      }
+    }
   }
 
   // ---- secuencia principal (Vídeo 1, o Audio si todos son audio)
@@ -361,8 +424,13 @@ export function compileRecipe(r: Recipe, input: CompileInput): CompileResult {
       }
       if (j < pieces.length - 1) c.anim.out = { ...c.anim.out, type: 'none' }
       c.start = Math.max(0, c.start)
+      if (grid && rc.beat !== false && !rc.keep?.length) {
+        const end = snapEnd(c.start, c.start + d, grid, a.kind === 'image', Math.max(0.3, (c.transitionIn?.duration ?? 0) + 0.2))
+        if (end !== null) c.out = c.in + (end - c.start) * c.speed
+        else warnings.push(`${where}: no se ajusta al ritmo (demasiado corto para llegar a un golpe, o la música ya ha terminado)`)
+      }
       main.clips.push(c)
-      cursor = c.start + d
+      cursor = c.start + clipDuration(c)
       segments.push({ recipeClip: i, clipId: c.id, src: rc.src, start: c.start, end: cursor, in: c.in, out: c.out })
     })
   })
@@ -475,6 +543,13 @@ export function compileRecipe(r: Recipe, input: CompileInput): CompileResult {
     if (r.subtitles.enabled === false) p.subtitles.enabled = false
   }
 
+  if (r.autoZoom) {
+    const o = typeof r.autoZoom === 'object' ? r.autoZoom : {}
+    p.autoZoom = { ...AUTOZOOM_DEFAULT, ...o, enabled: true }
+    if (!(p.autoZoom.amount > 0 && p.autoZoom.amount <= 0.5)) errs.push('autoZoom.amount: entre 0.05 y 0.5 (0.12 = 12 % más cerca)')
+    if (!(p.autoZoom.every >= 0)) errs.push('autoZoom.every: segundos (0 = solo en los cortes)')
+  }
+
   if (r.normalize !== undefined) p.audio.normalize = r.normalize
   if (r.ducking !== undefined) {
     p.audio.ducking = r.ducking !== false
@@ -571,6 +646,8 @@ export function describeProject(p: Project): string {
       if (c.anim.in.type !== 'none') bits.push(`entra ${c.anim.in.type}`)
       if (c.anim.out.type !== 'none') bits.push(`sale ${c.anim.out.type}`)
       if (c.view360) bits.push(`360 ${c.view360.mode}`)
+      if (c.effects.gyro) bits.push(`estabilizado giroscopio ${c.effects.gyro}`)
+      if (c.audio.cleanVoice) bits.push(`voz limpia ${c.audio.cleanVoice}`)
       if (c.kind === 'media' && t.kind !== 'text' && c.audio.volume !== 1 && !c.audio.muted) bits.push(`vol ${c.audio.volume}`)
       if (Object.keys(c.framing).length) bits.push(`encuadre propio: ${Object.keys(c.framing).join(', ')}`)
       bits.push(`[${c.id}]`)
@@ -579,6 +656,7 @@ export function describeProject(p: Project): string {
   }
   const words = p.subtitles.cues.reduce((n, c) => n + c.words.length, 0)
   L.push(`Subtítulos: ${p.subtitles.enabled ? 'sí' : 'no'} · estilo ${p.subtitles.style.preset} · ${p.subtitles.cues.length} frases, ${words} palabras`)
+  if (p.autoZoom?.enabled) L.push(`Zoom automático: +${Math.round(p.autoZoom.amount * 100)}% en cada corte${p.autoZoom.every ? ` y cada ${p.autoZoom.every} s` : ''}`)
   L.push(`Audio: normalizar ${p.audio.normalize ? 'sí' : 'no'} · ducking ${p.audio.ducking ? p.audio.duckAmount : 'no'}`)
   return L.join('\n')
 }

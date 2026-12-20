@@ -116,6 +116,50 @@ export default async function (win) {
   if (pv.startsWith('ERR')) log('toDataURL', pv)
   else writeFileSync(join(OUT, `pv_vertical_${(eqStart + 1.5).toFixed(2)}.png`), Buffer.from(pv.split(',')[1], 'base64'))
 
+  // herramientas: zoom automático, estabilización, voz limpia y ritmo (con los botones reales)
+  const click = (txt) => js(`(() => { const b = [...document.querySelectorAll('button')].find(b => b.textContent.includes(${JSON.stringify(txt)})); if (!b) return 'NO ENCONTRADO: ' + ${JSON.stringify(txt)}; b.click(); return 'ok' })()`)
+  await js(`(() => { const s = window.__editor.getState(); s.select([]); s.setTime(2.2) })()`)
+  await sleep(400)
+  log('zoom auto', await js(`(() => { const sec = [...document.querySelectorAll('.section')].find(x => x.querySelector('.section-h').textContent.includes('Zoom automático')); const t = sec && sec.querySelector('.section-h .toggle'); if (!t) return 'sin interruptor'; t.click(); return JSON.stringify(window.__editor.getState().project.autoZoom) })()`))
+  await shot('09_zoom_auto')
+  await js(`(() => {
+    const s = window.__editor.getState()
+    const v = s.project.tracks.filter(t => t.kind === 'video').pop()
+    s.commit(p => {
+      const tk = p.tracks.find(t => t.id === v.id)
+      tk.clips[0].audio.cleanVoice = 1
+      tk.clips[1].effects.gyro = 0.6
+    })
+    s.select([v.clips[0].id]); s.setTime(1)
+  })()`)
+  await sleep(500)
+  await js(`document.querySelector('.inspector').scrollTop = 99999`)
+  await shot('10_voz_limpia')
+  await js(`(() => { const s = window.__editor.getState(); s.select([s.project.tracks.filter(t => t.kind === 'video').pop().clips[1].id]) })()`)
+  await sleep(400)
+  await js(`(() => { const i = document.querySelector('.inspector'); const r = [...i.querySelectorAll('.row')].find(x => x.querySelector('.row-l').textContent === 'Estabilizar'); if (r) r.scrollIntoView() })()`)
+  await shot('11_giroscopio')
+  // ritmo: la música de prueba es un tono (sin golpes); luego se usan los golpes de la batería de la prueba de la CLI
+  await js(`(() => { const s = window.__editor.getState(); s.select([s.project.tracks.find(t => t.kind === 'audio' && t.clips.length).clips[0].id]) })()`)
+  await sleep(400)
+  log('detectar ritmo', await click('Detectar ritmo'))
+  await sleep(3000)
+  const drums = join(DIR, 'cli', 'drums.wav').replace(/\\/g, '/')
+  if (existsSync(drums)) {
+    log('golpes batería', await js(`(async () => {
+      const s = window.__editor.getState()
+      const mu = s.project.assets.find(a => a.name === 'music.mp3')
+      const r = await window.api.beats('${drums}')
+      s.updateAsset({ ...mu, beats: r.beats, bpm: r.bpm })
+      return r.bpm + ' BPM, ' + r.beats.length
+    })()`))
+    await sleep(500)
+    log('ajustar', await click('Ajustar cortes al ritmo'))
+    await sleep(600)
+    log('cortes', await js(`window.__editor.getState().project.tracks.filter(t => t.kind === 'video').pop().clips.map(c => (c.start + (c.out - c.in) / c.speed).toFixed(2)).join(', ')`))
+    await shot('12_ritmo')
+  } else log('falta', drums, '(ejecuta npm test antes)')
+
   // guardar proyecto y exportar ambos formatos
   const proj = join(OUT, 'prueba.vproj').replace(/\\/g, '/')
   await js(`window.api.saveProject('${proj}', JSON.stringify(window.__editor.getState().project))`)

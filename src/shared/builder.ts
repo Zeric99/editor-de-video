@@ -5,12 +5,21 @@ import {
   channelExpr, clipChannels, clipDuration, clipEnd, evalChannel, isStatic, maxScale, view360At, EPS
 } from './anim'
 import { buildAss, hasAssContent } from './ass'
+import { withAutoZoom } from './autozoom'
+
+/** Fuente sustituta de un clip (preparada antes de exportar): `offset` = segundo de la fuente original en que empieza el archivo. */
+export interface SourceOverride {
+  file: string
+  offset: number
+}
 
 export interface BuildEnv {
   tmpDir: string // carpeta temporal (se escriben ass/sendcmd/graph)
   fontsDir: string
   rnnoiseModel: string
   jobId: string
+  /** Vídeo estabilizado (Gyroflow) y audio limpio (DeepFilterNet) por id de clip. Los prepara src/main/prepare.ts. */
+  sources?: { video?: Record<string, SourceOverride>; audio?: Record<string, SourceOverride> }
 }
 
 export interface SideFile {
@@ -178,7 +187,8 @@ function clipVideo(cx: Ctx, c: Clip, a: Asset): string {
     }
     src = `[${st}]`
   } else {
-    const k = addInput(cx, ['-ss', n(c.in, 4), '-t', n(c.out - c.in + 2 / fps, 4), '-i', a.path])
+    const ov = cx.env.sources?.video?.[c.id]
+    const k = addInput(cx, ['-ss', n(Math.max(0, c.in - (ov?.offset ?? 0)), 4), '-t', n(c.out - c.in + 2 / fps, 4), '-i', ov?.file ?? a.path])
     src = `[${k}:v]`
   }
 
@@ -393,11 +403,15 @@ function audioGraph(cx: Ctx, total: number, normalize: boolean): string {
       if (!a || !a.hasAudio || c.audio.muted || c.audio.volume <= 0) return
       const D = clipDuration(c)
       const len = c.out - c.in
-      const src = a.raw360 ? a.raw360.files[0] : a.path
-      const k = addInput(cx, ['-ss', n(c.in, 4), '-t', n(len + 0.05, 4), '-i', src])
+      const ov = cx.env.sources?.audio?.[c.id]
+      const src = ov?.file ?? (a.raw360 ? a.raw360.files[0] : a.path)
+      const k = addInput(cx, ['-ss', n(Math.max(0, c.in - (ov?.offset ?? 0)), 4), '-t', n(len + 0.05, 4), '-i', src])
       const f: string[] = ['asetpts=PTS-STARTPTS', 'aresample=48000', 'aformat=channel_layouts=stereo']
       f.push(...atempoChain(c.speed))
-      if (c.audio.denoise) f.push(`arnndn=m=${fpath(cx.env.rnnoiseModel)}`)
+      const clean = (c.audio.cleanVoice ?? 0) > 0
+      // voz limpia: quita retumbe de viento/motor por debajo de la voz; si DeepFilterNet no está, RNNoise hace lo que puede
+      if (clean) f.push('highpass=f=80')
+      if (c.audio.denoise || (clean && !ov)) f.push(`arnndn=m=${fpath(cx.env.rnnoiseModel)}`)
       if (Math.abs(c.audio.volume - 1) > 1e-3) f.push(`volume=${n(c.audio.volume, 3)}`)
       let fi = c.audio.fadeIn
       let fo = c.audio.fadeOut
@@ -510,6 +524,7 @@ export function buildExport(p: Project, req: ExportRequest, preset: ExportPreset
   const o = p.outputs.find((x) => x.id === req.outputId)
   if (!o) throw new Error(`Salida no encontrada: ${req.outputId}`)
   const fps = req.fps || p.fps
+  p = withAutoZoom(p)
   const cx: Ctx = { p, o, fps, W: o.width, H: o.height, inputs: [], graph: [], files: [], env, label: 0 }
   const total = projectDuration(p)
   const NT = frames(total, fps)

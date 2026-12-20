@@ -97,6 +97,14 @@ const ClipView = memo(function ClipView({ c, track, zoom, selected, project }: {
         {c.kind === 'text' ? c.text?.content : c.label ?? a?.name}
       </div>
       {c.transitionIn && <div className="tr-zone" style={{ width: c.transitionIn.duration * zoom }} />}
+      {track.kind === 'audio' && !!a?.beats?.length && (
+        <svg className="beats" width={w} height={h}>
+          {a.beats.filter((b) => b >= c.in && b <= c.out).map((b, i) => {
+            const x = ((b - c.in) / c.speed) * zoom
+            return <line key={i} x1={x} x2={x} y1={h * 0.45} y2={h} />
+          })}
+        </svg>
+      )}
       {[...kfTimes].map((t) => (
         <span key={t} className="kf" style={{ left: t * zoom - 4 }} />
       ))}

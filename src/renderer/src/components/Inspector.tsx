@@ -3,6 +3,8 @@ import { Diamond } from 'lucide-react'
 import type { Clip, Ease, Mode360, Project, Prop, Transform } from '@shared/types'
 import { clipDuration, evalProp } from '@shared/anim'
 import { ANIM_IN, ANIM_LOOP, FONTS, OUTPUT_PRESETS, TEXT_ANIMS, TRANSITIONS, defaultEffects, defaultTransform } from '@shared/defaults'
+import { AUTOZOOM_DEFAULT, autoZoomTrack } from '@shared/autozoom'
+import { beatGrid, clipBeats, snapTrackToBeats } from '@shared/beats'
 import { getState, useStore } from '../store'
 import { api, fmtTime } from '../api'
 import { deleteClips, findClip, setTransition } from '../ops'
@@ -47,7 +49,10 @@ function ClipInspector({ clip: c, project, time, trackKind }: { clip: Clip; proj
   const a = c.assetId ? project.assets.find((x) => x.id === c.assetId) : undefined
   const out = project.outputs.find((o) => o.id === project.activeOutput) ?? project.outputs[0]
   const tl = Math.max(0, Math.min(clipDuration(c), time - c.start))
+  const env = useStore((st) => st.env)
   const [luts, setLuts] = useState<{ name: string; path: string }[]>([])
+  const [beatBusy, setBeatBusy] = useState(false)
+  const [every, setEvery] = useState('2')
   useEffect(() => {
     void api.luts().then(setLuts)
   }, [])
@@ -217,7 +222,24 @@ function ClipInspector({ clip: c, project, time, trackKind }: { clip: Clip; proj
           <Row label="Blanco y negro"><Toggle value={c.effects.grayscale} onChange={(v) => s().commit((p) => { findClip(p, c.id)!.clip.effects.grayscale = v })} /></Row>
           <Row label="Espejo"><Toggle label="H" value={c.effects.flipH} onChange={(v) => s().commit((p) => { findClip(p, c.id)!.clip.effects.flipH = v })} /> <Toggle label="V" value={c.effects.flipV} onChange={(v) => s().commit((p) => { findClip(p, c.id)!.clip.effects.flipV = v })} /></Row>
           <Row label="Fondo desenfocado" hint="Rellena el lienzo con la propia imagen desenfocada (vídeo horizontal en vertical)"><Toggle value={c.effects.blurFill} onChange={(v) => s().commit((p) => { const cl = findClip(p, c.id)!.clip; cl.effects.blurFill = v; if (v) cl.fit = 'contain' })} /></Row>
-          <Row label="Estabilizar" hint="deshake de FFmpeg (solo en export). Para 360/acción usa Gyroflow."><Toggle value={c.effects.stabilize} onChange={(v) => s().commit((p) => { findClip(p, c.id)!.clip.effects.stabilize = v })} /></Row>
+          {a?.kind === 'video' && (
+            <Row label="Estabilizar" hint="Básica: deshake de FFmpeg. Giroscopio: Gyroflow con los datos del sensor de la cámara (o midiendo la imagen si no los hay). Solo en export.">
+              <Select value={c.effects.gyro ? 'gyro' : c.effects.stabilize ? 'basic' : 'off'} options={[{ id: 'off', name: 'No' }, { id: 'basic', name: 'Básica' }, { id: 'gyro', name: 'Giroscopio (Gyroflow)' }]} onChange={(v) => s().commit((p) => {
+                const e = findClip(p, c.id)!.clip.effects
+                e.stabilize = v === 'basic'
+                if (v === 'gyro') e.gyro = e.gyro || 0.5
+                else delete e.gyro
+              })} />
+            </Row>
+          )}
+          {!!c.effects.gyro && (
+            <>
+              <Row label="Suavidad"><Slider value={c.effects.gyro} min={0.05} max={1} step={0.05} onChange={(v) => upd((cl) => (cl.effects.gyro = v))} /></Row>
+              {(a?.is360 || a?.raw360) ? <div className="hint warn">Gyroflow no estabiliza vídeo 360. Exporta el 360 con FlowState desde Insta360 Studio y usa ese archivo.</div>
+                : env && !env.gyroflow ? <div className="hint warn">Falta Gyroflow: ejecuta Instalar.bat. Mientras, se usa la estabilización básica.</div>
+                : <div className="hint">La primera exportación tarda más: Gyroflow prepara una copia estabilizada (queda en caché).</div>}
+            </>
+          )}
         </Section>
       )}
 
@@ -226,8 +248,46 @@ function ClipInspector({ clip: c, project, time, trackKind }: { clip: Clip; proj
           <Row label="Volumen"><Slider value={c.audio.volume} min={0} max={2} onChange={(v) => upd((cl) => (cl.audio.volume = v))} format={(v) => `${Math.round(v * 100)}%`} /></Row>
           <Row label="Fundido entrada"><Slider value={c.audio.fadeIn} min={0} max={5} step={0.1} onChange={(v) => upd((cl) => (cl.audio.fadeIn = v))} /></Row>
           <Row label="Fundido salida"><Slider value={c.audio.fadeOut} min={0} max={5} step={0.1} onChange={(v) => upd((cl) => (cl.audio.fadeOut = v))} /></Row>
-          <Row label="Reducir ruido" hint="arnndn (RNNoise): limpia voz con ruido de fondo, viento, etc. Solo en export."><Toggle value={c.audio.denoise} onChange={(v) => s().commit((p) => { findClip(p, c.id)!.clip.audio.denoise = v })} /></Row>
+          <Row label="Voz limpia" hint="DeepFilterNet (IA): quita viento, mar, motor y ruido de fondo dejando solo la voz. Solo en export."><Toggle value={!!c.audio.cleanVoice} onChange={(v) => s().commit((p) => { const au = findClip(p, c.id)!.clip.audio; if (v) au.cleanVoice = 1; else delete au.cleanVoice })} /></Row>
+          {!!c.audio.cleanVoice && (
+            <>
+              <Row label="Intensidad" hint="Menos = deja algo de ambiente (más natural)"><Slider value={c.audio.cleanVoice} min={0.1} max={1} step={0.05} onChange={(v) => upd((cl) => (cl.audio.cleanVoice = v))} format={(v) => `${Math.round(v * 100)}%`} /></Row>
+              {env && !env.deepFilter && <div className="hint warn">Falta DeepFilterNet: ejecuta Instalar.bat. Mientras, se usa RNNoise (limpia menos).</div>}
+            </>
+          )}
+          <Row label="Reducir ruido suave" hint="RNNoise: rápido, para ruido de fondo ligero. Solo en export."><Toggle value={c.audio.denoise} onChange={(v) => s().commit((p) => { findClip(p, c.id)!.clip.audio.denoise = v })} /></Row>
           <Row label="Silenciar"><Toggle value={c.audio.muted} onChange={(v) => s().commit((p) => { findClip(p, c.id)!.clip.audio.muted = v })} /></Row>
+        </Section>
+      )}
+      {c.kind === 'media' && a?.hasAudio && trackKind === 'audio' && (
+        <Section title="Ritmo">
+          {a.beats?.length ? (
+            <>
+              <div className="hint">{a.bpm} BPM · {clipBeats(c, a.beats).length} golpes en este clip (marcas en el timeline).</div>
+              <Row label="Cortar cada"><Select value={every} options={[{ id: '1', name: '1 golpe' }, { id: '2', name: '2 golpes' }, { id: '4', name: '4 golpes (compás)' }, { id: '8', name: '8 golpes' }]} onChange={setEvery} /></Row>
+              <Btn small onClick={() => {
+                const main = autoZoomTrack(project)
+                if (!main) return s().toast('No hay clips en la pista de vídeo principal', 'error')
+                let n = 0
+                s().commit((p) => { n = snapTrackToBeats(p, main.id, beatGrid(clipBeats(c, a.beats!), Number(every))) })
+                s().toast(n ? `${n} clips ajustados al ritmo (Ctrl+Z para deshacer)` : 'Ningún clip llega a un golpe: prueba cortando cada menos golpes', n ? 'info' : 'error')
+              }}>Ajustar cortes al ritmo</Btn>
+              <div className="hint">Coloca los clips de {autoZoomTrack(project)?.name ?? 'Vídeo 1'} uno tras otro y acorta cada uno hasta el golpe anterior a su final (las fotos se alargan o acortan al más cercano).</div>
+            </>
+          ) : (
+            <Btn small disabled={beatBusy} onClick={async () => {
+              setBeatBusy(true)
+              try {
+                const r = await api.beats(a.path)
+                s().updateAsset({ ...a, beats: r.beats, bpm: r.bpm })
+                if (!r.beats.length) s().toast('No se encontró ritmo en esta música', 'error')
+              } catch (e) {
+                s().toast(`No se pudo analizar: ${(e as Error).message}`, 'error')
+              } finally {
+                setBeatBusy(false)
+              }
+            }}>{beatBusy ? 'Analizando…' : 'Detectar ritmo'}</Btn>
+          )}
         </Section>
       )}
       <div className="dim small pad">Pista: {trackKind}</div>
@@ -262,6 +322,16 @@ function ProjectInspector({ project }: { project: Project }) {
           <option value="">+ Añadir formato…</option>
           {OUTPUT_PRESETS.filter((o) => !project.outputs.some((x) => x.id === o.id)).map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
         </select>
+      </Section>
+      <Section title="Zoom automático" right={<Toggle value={!!project.autoZoom?.enabled} onChange={(v) => s().commit((p) => { p.autoZoom = { ...AUTOZOOM_DEFAULT, ...p.autoZoom, enabled: v } })} />}>
+        <div className="hint">Acerca y aleja el encuadre en cada corte de la pista principal, para que los saltos al quitar silencios parezcan hechos a propósito. Se puede quitar cuando quieras: no cambia los clips.</div>
+        {project.autoZoom?.enabled && (
+          <>
+            <Row label="Cuánto acerca"><Slider value={project.autoZoom.amount} min={0.05} max={0.4} step={0.01} onChange={(v) => s().edit((p) => { p.autoZoom!.amount = v })} format={(v) => `+${Math.round(v * 100)}%`} /></Row>
+            <Row label="También cada" hint="Cambia de encuadre dentro de los clips largos. 0 = solo en los cortes"><Slider value={project.autoZoom.every} min={0} max={10} step={0.5} onChange={(v) => s().edit((p) => { p.autoZoom!.every = v })} format={(v) => (v ? `${v} s` : 'cortes')} /></Row>
+            {project.autoZoom.every > 0 && <Row label="Suave" hint="Acercamiento progresivo en vez de salto seco (solo dentro de un clip)"><Toggle value={project.autoZoom.smooth} onChange={(v) => s().commit((p) => { p.autoZoom!.smooth = v })} /></Row>}
+          </>
+        )}
       </Section>
       <Section title="Audio del proyecto">
         <Row label="Normalizar (-14 LUFS)" hint="Volumen estándar de TikTok/YouTube"><Toggle value={project.audio.normalize} onChange={(v) => s().commit((p) => { p.audio.normalize = v })} /></Row>

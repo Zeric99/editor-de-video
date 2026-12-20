@@ -46,6 +46,8 @@ Una receta describe un vídeo en JSON. `editor build` la convierte en un proyect
 | `audio` | música, efectos, voz en off |
 | `subtitles` | subtítulos automáticos (Whisper) o desde `.srt` |
 | `cutSilences` | `true` o `{ "thresholdDb": -35, "minSilence": 0.5, "padding": 0.12 }`: quita silencios de todos los clips principales |
+| `autoZoom` | `true` o `{ "amount": 0.12, "every": 0, "smooth": false }`: alterna encuadre normal / acercado (+12 %) en cada corte de la secuencia principal. `every` > 0 cambia también cada N s dentro de los clips largos. Ideal con `cutSilences`. En el editor se quita con un interruptor |
+| `cutToBeat` | `true` o `{ "every": 2, "offset": 0, "music": 0 }`: ajusta la duración de los clips principales para que cada corte caiga en un golpe de la música `audio[music]` (cada `every` golpes). Ver abajo |
 | `normalize` | normalizar a -14 LUFS (por defecto `true`) |
 | `ducking` | bajar la música cuando se habla. Por defecto `true` si hay `audio`. Admite un número 0..1 de intensidad |
 | `export` | `{ "preset", "presets": {salida: preset}, "dir", "name", "srt", "burnSubtitles" }` |
@@ -91,7 +93,9 @@ También vale un objeto `{ "id", "width", "height", "kind": "flat" }`.
 | `loop` | animación durante el clip: `kenBurnsIn`, `kenBurnsOut`, `punchIn` (con `{ "type": "punchIn", "at": 2.0 }`), `shake`, `pulse` |
 | `effects` | ver la tabla siguiente |
 | `crop` | `{ "left", "right", "top", "bottom" }` en fracciones 0..1 |
-| `volume`, `mute`, `denoise`, `fadeIn`, `fadeOut` | audio del clip |
+| `volume`, `mute`, `denoise`, `fadeIn`, `fadeOut` | audio del clip. `denoise` = RNNoise, suave y rápido |
+| `cleanVoice` | **voz limpia** con IA (DeepFilterNet): quita viento, mar, motor, ruido de fondo. `true` (máximo) o 0.1..1 (menos = deja algo de ambiente) |
+| `beat` | `false`: este clip no se ajusta al ritmo con `cutToBeat` |
 | `view360` | solo clips 360: `{ "mode": "flat" \| "tinyplanet" \| "tunnel", "yaw", "pitch", "roll", "fov" }`, animables con keyframes |
 
 **Efectos** (`effects`):
@@ -105,7 +109,9 @@ También vale un objeto `{ "id", "width", "height", "kind": "flat" }`.
 | `vignette` | 0..1 |
 | `blur` | desenfoque |
 | `sharpen` | 0..2 |
-| `grayscale`, `flipH`, `flipV`, `stabilize` | `true` / `false` |
+| `grayscale`, `flipH`, `flipV` | `true` / `false` |
+| `stabilize` | `true`: estabilización básica (deshake de FFmpeg) |
+| `gyro` | **estabilización con giroscopio** (Gyroflow): `true` (suavidad 0.5) o 0.05..1. Usa los datos del sensor de la cámara; si el vídeo no los trae, mide el movimiento con la imagen. No vale para 360 |
 | `lut` | ruta a un `.cube` |
 | `blurFill` | fondo desenfocado: vídeo horizontal dentro de lienzo vertical con `fit: contain` |
 
@@ -138,6 +144,24 @@ Los mismos campos que un clip, excepto `keep` y `transition`, más `at`, que es 
 
 ### Audio (`audio[]`)
 `src`, `at`, `in`, `out`, `dur`, `volume` (0..2), `fadeIn`, `fadeOut` y `loop`. Con `loop: true` la pista se repite hasta cubrir el vídeo. Si no se da `out`/`dur`, se corta al final del vídeo.
+
+### Cortar al ritmo (`cutToBeat`)
+La CLI detecta el tempo y los golpes de la música (`editor beats musica.mp3` los muestra) y ajusta cada clip principal:
+
+- Los **vídeos** se acortan hasta el último golpe antes de su final: nunca se alargan.
+- Las **imágenes** se alargan o acortan al golpe más cercano.
+- Los clips con `keep` o `cutSilences` no se ajustan, porque cortarían frases. Tampoco los que llevan `"beat": false`.
+- Si un clip es más corto que un golpe, o la música ya ha acabado, se queda igual y sale un aviso.
+
+La música debe empezar en un tiempo fijo (`"at": 0` o un número).
+
+```json
+{
+  "clips": [{ "src": "a.mp4", "out": 3 }, { "src": "foto.jpg" }, { "src": "b.mp4", "in": 10, "out": 14 }],
+  "audio": [{ "src": "musica.mp3", "volume": 0.8 }],
+  "cutToBeat": { "every": 2 }
+}
+```
 
 ### Subtítulos (`subtitles`)
 - `auto: true`: transcribe el audio del montaje final con Whisper, en local. Idioma en `lang` (`es` por defecto).

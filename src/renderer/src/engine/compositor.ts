@@ -2,6 +2,7 @@
 // usando la misma matemática de animación (shared/anim) que el export.
 import type { Asset, Clip, Effects, Output, Project } from '@shared/types'
 import { clipDuration, clipEnd, clipStateAt, view360At } from '@shared/anim'
+import { withAutoZoom } from '@shared/autozoom'
 import { mediaUrl } from '../api'
 import { V360Renderer } from './v360gl'
 import { drawTransition } from './transitions'
@@ -156,6 +157,7 @@ export class Compositor {
   }
 
   draw(p: Project, t: number) {
+    p = withAutoZoom(p)
     const { ctx, W, H } = this
     ctx.globalAlpha = 1
     ctx.globalCompositeOperation = 'source-over'
@@ -284,6 +286,8 @@ export class Compositor {
 
   /** Rectángulo (en píxeles de preview) que ocupa un clip, para el gizmo de transformación. */
   clipRect(p: Project, c: Clip, tl: number) {
+    p = withAutoZoom(p)
+    c = p.tracks.flatMap((t) => t.clips).find((x) => x.id === c.id) ?? c
     const a = p.assets.find((x) => x.id === c.assetId)
     if (!a || a.kind === 'audio') return null
     const OW = this.out.width

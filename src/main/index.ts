@@ -8,8 +8,9 @@ import { buildFrame } from '../shared/builder'
 import { checkEnv, run, setFfmpegDir } from './ffmpeg'
 import { probeAsset, processAsset } from './media'
 import { cancel, enqueue, onJobUpdate, setJobsNvenc } from './jobs'
-import { detectScenes, detectSilences, transcribe } from './ai'
-import { appRoot, configurePaths, fontsDir, jobsDir, lutsDir, modelsDir, rnnoiseModel, whisperModel } from './paths'
+import { detectBeats, detectScenes, detectSilences, transcribe } from './ai'
+import { prepareSources } from './prepare'
+import { appRoot, configurePaths, deepFilterBin, fontsDir, gyroflowBin, jobsDir, lutsDir, modelsDir, rnnoiseModel, whisperModel } from './paths'
 
 configurePaths({ root: app.getAppPath(), userData: app.getPath('userData') })
 
@@ -163,6 +164,8 @@ ipcMain.handle('app:env', () => ({
   ...env,
   whisper: existsSync(whisperModel()),
   rnnoise: existsSync(rnnoiseModel()),
+  deepFilter: existsSync(deepFilterBin()),
+  gyroflow: existsSync(gyroflowBin()),
   fontsDir: fontsDir(),
   modelsDir: modelsDir(),
   faceModel: existsSync(join(modelsDir(), 'blaze_face_short_range.tflite')),
@@ -251,7 +254,9 @@ ipcMain.handle('export:cancel', (_e, id: string) => cancel(id))
 
 ipcMain.handle('frame:render', async (_e, project: Project, outputId: string, t: number, target?: string) => {
   const file = target ?? join(jobsDir(), `frame_${Date.now()}.png`)
-  const envB = { tmpDir: jobsDir(), fontsDir: fontsDir(), rnnoiseModel: rnnoiseModel(), jobId: `frame_${Date.now()}` }
+  // fotograma suelto: usa el vídeo estabilizado si ya está en caché, sin lanzar Gyroflow
+  const prep = await prepareSources(structuredClone(project), { cachedOnly: true })
+  const envB = { tmpDir: jobsDir(), fontsDir: fontsDir(), rnnoiseModel: rnnoiseModel(), jobId: `frame_${Date.now()}`, sources: { video: prep.video } }
   const b = buildFrame(project, outputId, t, file, envB)
   for (const f of b.files) writeFileSync(f.path, f.content, 'utf8')
   const r = await run('ffmpeg', b.args)
@@ -267,6 +272,7 @@ ipcMain.handle('ai:transcribe', async (_e, project: Project, clipIds: string[] |
 })
 
 ipcMain.handle('ai:silences', (_e, file: string, from: number, to: number, db: number, minDur: number) => detectSilences(file, from, to, db, minDur))
+ipcMain.handle('ai:beats', (_e, file: string) => detectBeats(file))
 ipcMain.handle('ai:scenes', (_e, file: string, from: number, to: number, th: number) => detectScenes(file, from, to, th))
 
 ipcMain.handle('luts:list', () => {

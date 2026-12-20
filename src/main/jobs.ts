@@ -6,6 +6,7 @@ import { buildExport, cpuFallback } from '../shared/builder'
 import { buildSrt } from '../shared/ass'
 import { run } from './ffmpeg'
 import { fontsDir, jobsDir, rnnoiseModel, spatialMediaDir } from './paths'
+import { prepareSources } from './prepare'
 
 interface Job {
   info: JobInfo
@@ -74,7 +75,11 @@ export async function exportProject(project: Project, req: ExportRequest, opts: 
   if (!preset) throw new Error(`Preset desconocido: ${req.presetId}`)
   const jobId = opts.jobId ?? uid('job')
   const signal = opts.signal ?? {}
-  const env = { tmpDir: jobsDir(), fontsDir: fontsDir(), rnnoiseModel: rnnoiseModel(), jobId }
+  // voz limpia / estabilización: procesos externos con caché (puede marcar deshake si Gyroflow falla)
+  project = structuredClone(project)
+  const prep = await prepareSources(project, { onLog: opts.onLog, signal })
+  if (signal.cancelled) throw new Error('cancelled')
+  const env = { tmpDir: jobsDir(), fontsDir: fontsDir(), rnnoiseModel: rnnoiseModel(), jobId, sources: { video: prep.video, audio: prep.audio } }
   const b = buildExport(project, req, preset, env)
   for (const f of b.files) writeFileSync(f.path, f.content, 'utf8')
   // sin NVENC usable (driver/FFmpeg incompatibles) se va directo a CPU, sin intento fallido
@@ -100,11 +105,12 @@ export async function exportProject(project: Project, req: ExportRequest, opts: 
     writeFileSync(req.file.replace(/\.\w+$/, '.srt'), buildSrt(project), 'utf8')
   }
   const o = project.outputs.find((x) => x.id === req.outputId)
+  const notes = [...prep.warnings]
   if (o?.kind === '360' && req.inject360 !== false) {
     const err = await inject360(req.file)
-    return err ? `Vídeo exportado, pero no se pudieron inyectar los metadatos 360: ${err}` : 'Metadatos 360 inyectados (YouTube lo reconocerá como 360).'
+    notes.push(err ? `Vídeo exportado, pero no se pudieron inyectar los metadatos 360: ${err}` : 'Metadatos 360 inyectados (YouTube lo reconocerá como 360).')
   }
-  return ''
+  return notes.join('\n')
 }
 
 async function exec(j: Job) {

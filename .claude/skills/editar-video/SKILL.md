@@ -10,8 +10,8 @@ Guía completa: `AGENTS.md`. Léela antes de la primera edición de la sesión.
 
 Flujo:
 1. `doctor` una vez.
-2. Mira el material sin gastar: `probe`, `look <vídeo> --n 12` (lee la hoja JPG), `transcribe <vídeo>`, `silences`, `scenes`.
-3. Escribe `receta.json` junto al material. Corta con `keep` (tiempos de la fuente) o `cutSilences`; textos con `preset`; `subtitles.auto`.
+2. Mira el material sin gastar: `probe`, `look <vídeo> --n 12` (lee la hoja JPG), `transcribe <vídeo>`, `silences`, `scenes`, `beats <música>`.
+3. Escribe `receta.json` junto al material. Corta con `keep` (tiempos de la fuente) o `cutSilences`; textos con `preset`; `subtitles.auto`. Herramientas: `autoZoom`, `cleanVoice` (viento/mar/motor), `effects.gyro` (estabilizar), `cutToBeat` (cortes al ritmo).
 4. `describe receta.json` (texto) y luego `frames receta.json --n 8 --output <salida>`. Mira la hoja y corrige.
 5. `render receta.json`: archivos en `./export/`. Para que el usuario retoque: `build` y luego `open receta.vproj`.
 

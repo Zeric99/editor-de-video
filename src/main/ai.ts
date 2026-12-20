@@ -4,7 +4,8 @@ import type { Clip, Cue, Project, Word } from '../shared/types'
 import { clipDuration, clipEnd } from '../shared/anim'
 import { fpath } from '../shared/builder'
 import { uid } from '../shared/defaults'
-import { run } from './ffmpeg'
+import { run, runBuffer } from './ffmpeg'
+import { BEAT_SR, detectBeatsPcm } from '../shared/beats'
 import { jobsDir, whisperModel } from './paths'
 
 /** Agrupa palabras en frases (cues). */
@@ -187,4 +188,14 @@ export async function detectScenes(file: string, from: number, to: number, thres
     if (m && /Parsed_showinfo/.test(line)) times.push(from + Number(m[1]))
   }
   return times
+}
+
+/** Tempo y golpes de un audio (tiempos de la fuente). `to` <= 0: hasta el final. */
+export async function detectBeats(file: string, from = 0, to = 0): Promise<{ bpm: number; beats: number[] }> {
+  const args = ['-hide_banner', '-v', 'error', '-ss', String(from), ...(to > from ? ['-t', String(to - from)] : []), '-i', file, '-vn', '-ac', '1', '-ar', String(BEAT_SR), '-f', 'f32le', '-']
+  const buf = await runBuffer('ffmpeg', args)
+  const n = Math.floor(buf.byteLength / 4)
+  const pcm = new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + n * 4)) // copia alineada
+  const r = detectBeatsPcm(pcm)
+  return { bpm: r.bpm, beats: r.beats.map((b) => Math.round((b + from) * 1000) / 1000) }
 }

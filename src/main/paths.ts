@@ -22,6 +22,9 @@ export const lutsDir = () => join(resDir(), 'luts')
 export const rnnoiseModel = () => join(resDir(), 'rnnoise', 'std.rnnn')
 export const whisperModel = () => join(modelsDir(), 'ggml-large-v3-turbo-q5_0.bin')
 export const spatialMediaDir = () => join(appRoot(), 'tools', 'spatial-media')
+/** DeepFilterNet (voz limpia) y Gyroflow (estabilización): los descarga scripts/instalar.ps1 en tools/. */
+export const deepFilterBin = () => process.env.EDITOR_DEEPFILTER || join(appRoot(), 'tools', 'deepfilter', 'deep-filter.exe')
+export const gyroflowBin = () => process.env.EDITOR_GYROFLOW || join(appRoot(), 'tools', 'gyroflow', 'Gyroflow.exe')
 
 export function cacheDir(): string {
   const d = join(userData, 'cache')
