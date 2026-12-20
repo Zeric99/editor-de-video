@@ -1,0 +1,190 @@
+import { existsSync, readFileSync, unlinkSync } from 'node:fs'
+import { join } from 'node:path'
+import type { Clip, Cue, Project, Word } from '../shared/types'
+import { clipDuration, clipEnd } from '../shared/anim'
+import { fpath } from '../shared/builder'
+import { uid } from '../shared/defaults'
+import { run } from './ffmpeg'
+import { jobsDir, whisperModel } from './paths'
+
+/** Agrupa palabras en frases (cues). */
+export function wordsToCues(words: Word[]): Cue[] {
+  const cues: Cue[] = []
+  let cur: Word[] = []
+  const flush = () => {
+    if (!cur.length) return
+    cues.push({ id: uid('cue'), start: cur[0].start, end: cur[cur.length - 1].end, words: cur })
+    cur = []
+  }
+  for (const w of words) {
+    const prev = cur[cur.length - 1]
+    if (prev && (w.start - prev.end > 0.8 || cur.length >= 12)) flush()
+    cur.push(w)
+    if (/[.!?…]$/.test(w.text)) flush()
+  }
+  flush()
+  return cues
+}
+
+// Artefactos de Whisper que nunca son voz real
+const ALWAYS_FAKE = [/subt[ií]tulos (realizados|por) /i, /amara\.org/i, /^\s*\[.*\]\s*$/, /^\s*\(.*\)\s*$/]
+// Frases que Whisper se inventa sobre silencio, música o ruido... pero que un youtuber también dice de verdad.
+// Solo se quitan si además "suenan" inventadas (lentas, palabras espaciadas, o sobre silencio).
+const TYPICAL_FAKE = [/gracias por ver/i, /suscr[ií]be/i, /thanks? for watching/i, /please subscribe/i, /^\s*m[uú]sica\.?\s*$/i, /^\s*gracias\.?\s*$/i]
+
+/** Limpia tokens: une signos de puntuación sueltos a la palabra anterior. */
+function mergeTokens(raw: { start: number; end: number; text: string }[]): Word[] {
+  const out: Word[] = []
+  for (const r of raw) {
+    const t = r.text.trim()
+    if (!t) continue
+    const isPunct = /^[.,;:!?…»)"]+$/.test(t)
+    if (isPunct && out.length) {
+      const last = out[out.length - 1]
+      last.text += t
+      last.end = Math.max(last.end, r.end)
+    } else {
+      out.push({ text: t, start: r.start, end: r.end })
+    }
+  }
+  return out
+}
+
+function dropHallucinations(cues: Cue[], suspicious: (c: Cue) => boolean): Cue[] {
+  return cues.filter((c) => {
+    const txt = c.words.map((w) => w.text).join(' ')
+    if (ALWAYS_FAKE.some((re) => re.test(txt))) return false
+    if (TYPICAL_FAKE.some((re) => re.test(txt))) {
+      const rate = c.words.length / Math.max(0.1, c.end - c.start)
+      return !(rate < 1.8 || suspicious(c))
+    }
+    return !suspicious(c)
+  })
+}
+
+/**
+ * Transcribe la voz del timeline (o solo los clips indicados) con el filtro whisper de FFmpeg.
+ * Devuelve palabras con tiempos en el timeline.
+ */
+export async function transcribe(p: Project, clipIds: string[] | null, language: string, onProgress: (x: number) => void): Promise<Cue[]> {
+  const model = whisperModel()
+  if (!existsSync(model)) throw new Error(`No se encuentra el modelo de whisper en ${model}`)
+  const clips: Clip[] = []
+  for (const t of p.tracks) {
+    if (t.muted) continue
+    for (const c of t.clips) {
+      if (c.kind !== 'media') continue
+      if (clipIds && !clipIds.includes(c.id)) continue
+      const a = p.assets.find((x) => x.id === c.assetId)
+      if (!a?.hasAudio || c.audio.muted) continue
+      // por defecto solo voz: clips de pistas de vídeo; si se seleccionan explícitamente, cualquiera
+      if (!clipIds && t.kind === 'audio') continue
+      clips.push(c)
+    }
+  }
+  if (!clips.length) throw new Error('No hay clips con audio para transcribir (por defecto se usan los vídeos; selecciona un clip de audio para transcribirlo).')
+  const args: string[] = ['-hide_banner', '-y', '-nostats', '-progress', 'pipe:1']
+  const graph: string[] = []
+  const labels: string[] = []
+  const t0 = Math.min(...clips.map((c) => c.start))
+  const t1 = Math.max(...clips.map((c) => clipEnd(c)))
+  clips.forEach((c, i) => {
+    const a = p.assets.find((x) => x.id === c.assetId)!
+    args.push('-ss', String(c.in), '-t', String(c.out - c.in), '-i', a.raw360 ? a.raw360.files[0] : a.path)
+    const f = ['asetpts=PTS-STARTPTS', 'aresample=16000', 'aformat=channel_layouts=mono']
+    let s = c.speed
+    while (s > 2) { f.push('atempo=2'); s /= 2 }
+    while (s < 0.5) { f.push('atempo=0.5'); s /= 0.5 }
+    if (Math.abs(s - 1) > 1e-6) f.push(`atempo=${s}`)
+    f.push(`apad,atrim=duration=${clipDuration(c)}`)
+    const ms = Math.round((c.start - t0) * 1000)
+    if (ms > 0) f.push(`adelay=delays=${ms}:all=1`)
+    graph.push(`[${i}:a]${f.join(',')}[a${i}]`)
+    labels.push(`[a${i}]`)
+  })
+  const dest = join(jobsDir(), `whisper_${Date.now()}.json`)
+  const lang = language || 'auto'
+  const input = labels.length > 1 ? `${labels.join('')}amix=inputs=${labels.length}:normalize=0,` : labels[0]
+  graph.push(`${input}silencedetect=n=-35dB:d=0.25,whisper=model=${fpath(model)}:language=${lang}:queue=8:max_len=1:format=json:destination=${fpath(dest)}[out]`)
+  args.push('-filter_complex', graph.join(';'), '-map', '[out]', '-f', 'null', '-')
+  const r = await run('ffmpeg', args, { duration: t1 - t0, onProgress: (x) => onProgress(x) })
+  if (r.code !== 0) throw new Error(r.stderr.slice(-1500))
+  if (!existsSync(dest)) return []
+  const raw = readFileSync(dest, 'utf8')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => {
+      try {
+        const j = JSON.parse(l)
+        return { start: Number(j.start) / 1000 + t0, end: Number(j.end) / 1000 + t0, text: String(j.text ?? '') }
+      } catch {
+        return null
+      }
+    })
+    .filter((x): x is { start: number; end: number; text: string } => !!x)
+  try {
+    unlinkSync(dest)
+  } catch {
+    /* noop */
+  }
+  // Silencios detectados en el mismo pase (tiempos del timeline)
+  const silences: { start: number; end: number }[] = []
+  let sStart: number | null = null
+  for (const line of r.stderr.split('\n')) {
+    const a = /silence_start:\s*(-?[\d.]+)/.exec(line)
+    const b = /silence_end:\s*(-?[\d.]+)/.exec(line)
+    if (a) sStart = Math.max(0, Number(a[1])) + t0
+    if (b && sStart !== null) {
+      silences.push({ start: sStart, end: Number(b[1]) + t0 })
+      sStart = null
+    }
+  }
+  if (sStart !== null) silences.push({ start: sStart, end: t1 })
+  // Whisper alarga la última palabra de cada frase sobre el silencio o el ruido que sigue, y a veces
+  // "completa" una palabra cortada al final: se recortan los finales a algo verosímil.
+  const clamped = raw
+    .filter((w) => w.start < t1 - 0.05)
+    .map((w) => {
+      let end = Math.min(w.end, t1)
+      const sil = silences.find((s) => s.start > w.start + 0.05 && s.start < end)
+      if (sil) end = sil.start
+      end = Math.min(end, w.start + Math.max(0.6, 0.12 * w.text.trim().length))
+      return { ...w, end: Math.max(end, w.start + 0.05) }
+    })
+  // Whisper se inventa frases sobre el silencio ("gracias por ver el vídeo"...): fuera las que caen casi
+  // enteras en silencio o empiezan en mitad de uno (la voz real empieza, como pronto, donde acaba el silencio)
+  const silentShare = (a: number, b: number) => silences.reduce((n, s) => n + Math.max(0, Math.min(b, s.end) - Math.max(a, s.start)), 0) / Math.max(0.01, b - a)
+  if (process.env.EDITOR_DEBUG) console.error('[whisper] silencios', JSON.stringify(silences), '\n[whisper] palabras', JSON.stringify(clamped))
+  const startsInSilence = (t: number) => silences.some((s) => t > s.start + 0.05 && t < s.end - 0.25)
+  return dropHallucinations(wordsToCues(mergeTokens(clamped)), (c) => silentShare(c.start, c.end) >= 0.7 || startsInSilence(c.start))
+}
+
+/** Detecta silencios en [in,out] del archivo. Tiempos en segundos de la fuente. */
+export async function detectSilences(file: string, from: number, to: number, thresholdDb: number, minDur: number) {
+  const r = await run('ffmpeg', ['-hide_banner', '-nostats', '-ss', String(from), '-t', String(to - from), '-i', file, '-af', `silencedetect=n=${thresholdDb}dB:d=${minDur}`, '-f', 'null', '-'])
+  const out: { start: number; end: number }[] = []
+  let cur: number | null = null
+  for (const line of r.stderr.split('\n')) {
+    const s = line.match(/silence_start:\s*(-?[\d.]+)/)
+    const e = line.match(/silence_end:\s*(-?[\d.]+)/)
+    if (s) cur = Math.max(0, Number(s[1]))
+    if (e && cur !== null) {
+      out.push({ start: from + cur, end: from + Number(e[1]) })
+      cur = null
+    }
+  }
+  if (cur !== null) out.push({ start: from + cur, end: to })
+  return out
+}
+
+/** Cambios de escena (tiempos de la fuente). */
+export async function detectScenes(file: string, from: number, to: number, threshold: number) {
+  const r = await run('ffmpeg', ['-hide_banner', '-nostats', '-ss', String(from), '-t', String(to - from), '-i', file, '-vf', `scale=320:-2,select='gt(scene,${threshold})',showinfo`, '-an', '-f', 'null', '-'])
+  const times: number[] = []
+  for (const line of r.stderr.split('\n')) {
+    const m = line.match(/pts_time:\s*([\d.]+)/)
+    if (m && /Parsed_showinfo/.test(line)) times.push(from + Number(m[1]))
+  }
+  return times
+}

@@ -1,0 +1,14 @@
+node_modules/
+out/
+dist/
+*.log
+*.part
+__pycache__/
+# modelo de Whisper (550 MB): lo descarga Instalar.bat
+resources/models/*.bin
+# FFmpeg propio opcional (ver README)
+tools/ffmpeg/
+# exportaciones y pruebas locales
+export/
+*.vproj
+.claude/settings.local.json
