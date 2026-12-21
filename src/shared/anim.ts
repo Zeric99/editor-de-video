@@ -186,11 +186,13 @@ export function clipChannels(c: Clip, outputId: string): Channels {
       break
     }
     case 'shake':
+      ch.scale.push({ kind: 'const', v: 1 + 0.07 * I }) // margen para que el temblor no destape los bordes
       ch.x.push({ kind: 'osc', amp: 0.012 * I, freq: 9, phase: 0, from: 0, to: D })
       ch.y.push({ kind: 'osc', amp: 0.01 * I, freq: 7, phase: 1.3, from: 0, to: D })
       ch.rotation.push({ kind: 'osc', amp: 1.2 * I, freq: 5, phase: 0.4, from: 0, to: D })
       break
     case 'pulse':
+      ch.scale.push({ kind: 'const', v: 1 + 0.045 * I })
       ch.scale.push({ kind: 'osc', amp: 0.04 * I, freq: 1.5, phase: 0, from: 0, to: D })
       break
     case 'none':
@@ -256,20 +258,52 @@ function easeExpr(e: Ease, P: string): string {
   }
 }
 
+/**
+ * Expresión por tramos de una curva. Los tramos van en un árbol binario de if(): FFmpeg no admite más de
+ * ~100 niveles de anidamiento, y así 1000 keyframes son solo 10.
+ */
 export function keysExpr(keys: Keyframe[], T: string): string {
   if (keys.length === 1) return num(keys[0].v)
-  let expr = num(keys[keys.length - 1].v)
-  for (let i = keys.length - 2; i >= 0; i--) {
+  const segs: { until: number; expr: string }[] = [{ until: keys[0].t, expr: num(keys[0].v) }]
+  for (let i = 0; i < keys.length - 1; i++) {
     const a = keys[i]
     const b = keys[i + 1]
     const span = b.t - a.t
-    const seg =
-      span <= 0
-        ? num(b.v)
+    segs.push({
+      until: b.t,
+      expr: span <= 0 || a.v === b.v
+        ? num(a.v)
         : `(${num(a.v)}+(${num(b.v - a.v)})*${easeExpr(a.ease, `clip((${T}-${num(a.t)})/${num(span)},0,1)`)})`
-    expr = `if(lt(${T},${num(b.t)}),${seg},${expr})`
+    })
   }
-  return `if(lt(${T},${num(keys[0].t)}),${num(keys[0].v)},${expr})`
+  segs.push({ until: Infinity, expr: num(keys[keys.length - 1].v) })
+  const tree = (lo: number, hi: number): string => {
+    if (lo === hi) return segs[lo].expr
+    const mid = (lo + hi) >> 1
+    return `if(lt(${T},${num(segs[mid].until)}),${tree(lo, mid)},${tree(mid + 1, hi)})`
+  }
+  return tree(0, segs.length - 1)
+}
+
+/** Reduce las curvas a lo que se ve entre t0 y t1: quita keyframes de fuera y convierte en constante lo que no cambia. */
+export function windowCurves(cs: Curve[], t0: number, t1: number): Curve[] {
+  return cs.map((c) => {
+    if (c.kind !== 'keys' || c.keys.length === 0) return c
+    const ks = c.keys
+    const e = 1e-6
+    let i0 = 0
+    while (i0 < ks.length - 1 && ks[i0 + 1].t <= t0 + e) i0++
+    let i1 = i0
+    while (i1 < ks.length - 1 && ks[i1].t < t1 - e) i1++
+    const cut = ks.slice(i0, i1 + 1)
+    const v0 = evalKeys(cut, t0)
+    const still = cut.every((k, i) => {
+      const next = cut[i + 1]
+      if (i > 0 && k.t <= t1 + e && k.v !== v0) return false
+      return !next || k.ease === 'hold' || k.v === next.v || k.t >= t1 - e || t1 - t0 < e
+    })
+    return still ? { kind: 'const', v: v0 } : { kind: 'keys', keys: cut }
+  })
 }
 
 export function curveExpr(c: Curve, T: string): string {

@@ -3,7 +3,8 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, existsSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
-import { buildExport, buildFrame, cpuFallback } from '../src/shared/builder'
+import { buildFrame } from '../src/shared/builder'
+import { renderProject } from '../src/main/render'
 import { newProject, newMediaClip, newTextClip, EXPORT_PRESETS, OUTPUT_PRESETS, P } from '../src/shared/defaults'
 import { buildAss, paginate } from '../src/shared/ass'
 import type { Asset, Project } from '../src/shared/types'
@@ -29,12 +30,7 @@ function asset(id: string, kind: Asset['kind'], path: string, w: number, h: numb
 function run(p: Project, outputId: string, presetId: string, file: string, extra: Partial<{ burn: boolean }> = {}) {
   const preset = EXPORT_PRESETS.find((x) => x.id === presetId)!
   const env = { tmpDir: DIR, fontsDir: FONTS, rnnoiseModel: RNN, jobId: `t_${outputId}_${presetId}` }
-  const r = buildExport(p, { outputId, presetId, fps: 30, file, burnSubtitles: extra.burn ?? true, sidecarSrt: false, normalizeAudio: true }, preset, env)
-  for (const f of r.files) writeFileSync(f.path, f.content)
-  let res = spawnSync('ffmpeg', r.args, { encoding: 'utf8' })
-  if (res.status !== 0 && r.usesNvenc) res = spawnSync('ffmpeg', cpuFallback(r.args), { encoding: 'utf8' })
-  if (res.status !== 0) throw new Error(res.stderr.slice(-3000) + '\n\nGRAPH:\n' + r.graph)
-  return r
+  return renderProject(p, { outputId, presetId, fps: 30, file, burnSubtitles: extra.burn ?? true, sidecarSrt: false, normalizeAudio: true }, preset, env)
 }
 
 beforeAll(() => {
@@ -111,10 +107,10 @@ describe('ASS', () => {
 })
 
 describe('export real con FFmpeg', () => {
-  it('vertical 9:16 con transición, keyframes, texto, subtítulos y ducking', () => {
+  it('vertical 9:16 con transición, keyframes, texto, subtítulos y ducking', async () => {
     const p = baseProject()
     const out = join(DIR, 'out_vertical.mp4')
-    const r = run(p, 'vertical', 'social', out)
+    const r = await run(p, 'vertical', 'social', out)
     const pr = probe(out)
     const v = pr.streams.find((s: any) => s.codec_type === 'video')
     expect(v.width).toBe(1080)
@@ -124,18 +120,18 @@ describe('export real con FFmpeg', () => {
     expect(r.duration).toBeCloseTo(6.5, 1)
   })
 
-  it('horizontal 16:9 con encuadre independiente', () => {
+  it('horizontal 16:9 con encuadre independiente', async () => {
     const p = baseProject()
     const c = p.tracks.find((t) => t.kind === 'video' && t.name.endsWith('1'))!.clips[0]
     c.framing['horizontal'] = { ...c.transform, scale: P(0.8), x: P(-0.1) }
     const out = join(DIR, 'out_horizontal.mp4')
-    run(p, 'horizontal', 'youtube_hq', out)
+    await run(p, 'horizontal', 'youtube_hq', out)
     const v = probe(out).streams.find((s: any) => s.codec_type === 'video')
     expect(v.width).toBe(1920)
     expect(v.codec_name).toBe('hevc')
   })
 
-  it('360 -> plano con yaw animado y tiny planet', () => {
+  it('360 -> plano con yaw animado y tiny planet', async () => {
     const p = newProject('360')
     const E = asset('E', 'video', join(DIR, 'eq.mp4'), 3840, 1920, 4, false, true)
     p.assets.push(E)
@@ -151,11 +147,11 @@ describe('export real con FFmpeg', () => {
     v1.clips.push(c, c2)
     p.subtitles.cues = []
     const out = join(DIR, 'out_360.mp4')
-    run(p, 'vertical', 'social', out)
+    await run(p, 'vertical', 'social', out)
     expect(probe(out).streams[0].height).toBe(1920)
   })
 
-  it('concat con fondo desenfocado y clips de distinto aspecto (SAR)', () => {
+  it('concat con fondo desenfocado y clips de distinto aspecto (SAR)', async () => {
     const p = baseProject()
     const v1 = p.tracks.find((t) => t.kind === 'video' && t.name.endsWith('1'))!
     const [c1, c2] = v1.clips
@@ -164,11 +160,11 @@ describe('export real con FFmpeg', () => {
     c2.transitionIn = undefined
     c2.start = 4
     const out = join(DIR, 'out_sar.mp4')
-    run(p, 'vertical', 'social', out)
+    await run(p, 'vertical', 'social', out)
     expect(existsSync(out)).toBe(true)
   })
 
-  it('corte + corte + transición (concat seguido de xfade)', () => {
+  it('corte + corte + transición (concat seguido de xfade)', async () => {
     const p = baseProject()
     const v1 = p.tracks.find((t) => t.kind === 'video' && t.name.endsWith('1'))!
     const A = p.assets.find((a) => a.id === 'A')!
@@ -178,11 +174,11 @@ describe('export real con FFmpeg', () => {
     const c3 = newMediaClip(A, 3.6, 'video'); c3.in = 1; c3.out = 3; c3.transitionIn = { type: 'circleopen', duration: 0.4 }
     v1.clips = [c1, c2, c3]
     const out = join(DIR, 'out_concat_xfade.mp4')
-    run(p, 'vertical', 'social', out)
+    await run(p, 'vertical', 'social', out)
     expect(existsSync(out)).toBe(true)
   })
 
-  it('export 360 nativo', () => {
+  it('export 360 nativo', async () => {
     const p = newProject('360n')
     p.outputs.push({ ...OUTPUT_PRESETS.find((o) => o.id === 'v360')! })
     const E = asset('E', 'video', join(DIR, 'eq.mp4'), 3840, 1920, 4, false, true)
@@ -191,7 +187,7 @@ describe('export real con FFmpeg', () => {
     c.out = 1
     p.tracks.find((t) => t.kind === 'video')!.clips.push(c)
     const out = join(DIR, 'out_360native.mp4')
-    run(p, 'v360', 'youtube_hq', out)
+    await run(p, 'v360', 'youtube_hq', out)
     const v = probe(out).streams[0]
     expect(v.width).toBe(3840)
     expect(v.height).toBe(1920)
@@ -236,11 +232,11 @@ describe('export real con FFmpeg', () => {
     expect(existsSync(out)).toBe(true)
   })
 
-  it('GIF', () => {
+  it('GIF', async () => {
     const p = baseProject()
     p.outputs.push({ ...OUTPUT_PRESETS.find((o) => o.id === 'square')! })
     const out = join(DIR, 'out.gif')
-    run(p, 'square', 'gif', out)
+    await run(p, 'square', 'gif', out)
     expect(existsSync(out)).toBe(true)
   }, 180000)
 })

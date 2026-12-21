@@ -1,13 +1,13 @@
 import { app, BrowserWindow, dialog, ipcMain, protocol, shell } from 'electron'
-import { createReadStream, existsSync, unwatchFile, watchFile, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, copyFileSync } from 'node:fs'
-import { basename, extname, join } from 'node:path'
+import { createReadStream, existsSync, unwatchFile, watchFile, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, copyFileSync } from 'node:fs'
+import { basename, extname, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { pathToFileURL } from 'node:url'
 import type { Asset, ExportRequest, Project } from '../shared/types'
 import { buildFrame } from '../shared/builder'
-import { checkEnv, run, setFfmpegDir } from './ffmpeg'
+import { checkEnv, killAll, run, setFfmpegDir } from './ffmpeg'
 import { probeAsset, processAsset } from './media'
-import { cancel, enqueue, onJobUpdate, setJobsNvenc } from './jobs'
+import { cancel, cleanTemp, enqueue, exportsRunning, onJobUpdate, setJobsNvenc } from './jobs'
 import { detectBeats, detectScenes, detectSilences, transcribe } from './ai'
 import { prepareSources } from './prepare'
 import { appRoot, configurePaths, deepFilterBin, fontsDir, gyroflowBin, jobsDir, lutsDir, modelsDir, rnnoiseModel, whisperModel } from './paths'
@@ -20,6 +20,22 @@ protocol.registerSchemesAsPrivileged([
 
 let win: BrowserWindow | null = null
 let env = { ok: false, version: '', nvenc: false, nvencError: '', missing: [] as string[] }
+let envReady: Promise<void> = Promise.resolve()
+
+/** Texto sin BOM (el Bloc de notas y PowerShell lo añaden y JSON.parse no lo admite). */
+const readText = (f: string) => readFileSync(f, 'utf8').replace(/^\uFEFF/, '')
+
+/** Escribe en un temporal y renombra: un corte de luz o un cierre a medias nunca deja el proyecto roto. */
+function writeSafe(file: string, data: string) {
+  const tmp = `${file}.tmp`
+  writeFileSync(tmp, data, 'utf8')
+  try {
+    renameSync(tmp, file)
+  } catch {
+    writeFileSync(file, data, 'utf8') // destino bloqueado para renombrar (OneDrive, antivirus)
+    rmSync(tmp, { force: true })
+  }
+}
 
 const MIME: Record<string, string> = {
   '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.mkv': 'video/x-matroska', '.m4a': 'audio/mp4',
@@ -41,8 +57,10 @@ function handleMedia(req: Request): Response {
   const range = req.headers.get('range')
   if (range) {
     const m = range.match(/bytes=(\d*)-(\d*)/)
-    const start = m && m[1] ? Number(m[1]) : 0
-    const end = m && m[2] ? Math.min(Number(m[2]), st.size - 1) : st.size - 1
+    const tail = m && !m[1] && m[2] // "bytes=-500": los últimos 500
+    const start = tail ? Math.max(0, st.size - Number(m[2])) : m && m[1] ? Number(m[1]) : 0
+    const end = !tail && m && m[2] ? Math.min(Number(m[2]), st.size - 1) : st.size - 1
+    if (start > end) return new Response(null, { status: 416, headers: { ...headers, 'Content-Range': `bytes */${st.size}` } })
     headers['Content-Range'] = `bytes ${start}-${end}/${st.size}`
     headers['Content-Length'] = String(end - start + 1)
     const body = Readable.toWeb(createReadStream(p, { start, end })) as unknown as ReadableStream
@@ -92,6 +110,14 @@ function createWindow() {
   win.webContents.on('before-input-event', (_e, input) => {
     if (input.key === 'F12' && input.type === 'keyDown') win?.webContents.toggleDevTools()
   })
+  // si la interfaz se cae no puede contestar a "¿guardar?": se recarga (el autoguardado sigue ahí) o se cierra
+  win.webContents.on('render-process-gone', (_e, d) => {
+    if (!win || d.reason === 'clean-exit') return
+    const again = dialog.showMessageBoxSync(win, { type: 'error', message: 'La interfaz se ha cerrado inesperadamente', detail: 'Al volver a abrirla podrás recuperar el último autoguardado.', buttons: ['Volver a abrir', 'Salir'], defaultId: 0 }) === 0
+    if (again) return win.webContents.reload()
+    ;(win as any).__forceClose = true
+    win.close()
+  })
   win.on('close', (e) => {
     if ((win as any).__forceClose) return
     e.preventDefault()
@@ -100,12 +126,12 @@ function createWindow() {
 }
 
 // ---- abrir .vproj pasado por línea de comandos (editor open / doble clic) y una sola ventana
-const vprojArg = (args: string[]) => args.find((a) => /\.vproj$/i.test(a) && existsSync(a)) ?? null
+const vprojArg = (args: string[], cwd = process.cwd()) => args.filter((a) => /\.vproj$/i.test(a)).map((a) => resolve(cwd, a)).find((a) => existsSync(a)) ?? null
 let initialFile = vprojArg(process.argv)
 if ((!process.env.EDITOR_E2E || process.env.EDITOR_SINGLE) && !app.requestSingleInstanceLock()) app.quit()
-app.on('second-instance', (_e, args) => {
-  const f = vprojArg(args)
-  if (f) send('project:open-file', { path: f, data: readFileSync(f, 'utf8') })
+app.on('second-instance', (_e, args, cwd) => {
+  const f = vprojArg(args, cwd)
+  if (f) send('project:open-file', { path: f, data: readText(f) })
   if (win) {
     if (win.isMinimized()) win.restore()
     win.focus()
@@ -114,7 +140,7 @@ app.on('second-instance', (_e, args) => {
 ipcMain.handle('app:initial-file', () => {
   const f = initialFile
   initialFile = null
-  return f ? { path: f, data: readFileSync(f, 'utf8') } : null
+  return f ? { path: f, data: readText(f) } : null
 })
 
 // ---- vigilar el proyecto abierto: si otro programa (una IA con la CLI) lo cambia, la app lo recarga
@@ -125,14 +151,14 @@ ipcMain.handle('project:watch', (_e, file: string | null) => {
   watched = file
   if (!file) return
   try {
-    lastWritten = readFileSync(file, 'utf8')
+    lastWritten = readText(file)
   } catch {
     lastWritten = ''
   }
   watchFile(file, { interval: 800 }, () => {
     let data = ''
     try {
-      data = readFileSync(file, 'utf8')
+      data = readText(file)
     } catch {
       return
     }
@@ -151,16 +177,21 @@ app.whenReady().then(async () => {
   protocol.handle('media', handleMedia)
   const ffDir = process.env.EDITOR_FFMPEG_DIR || join(app.getAppPath(), 'tools', 'ffmpeg', 'bin')
   if (existsSync(join(ffDir, 'ffmpeg.exe'))) setFfmpegDir(ffDir)
-  env = await checkEnv()
-  setJobsNvenc(env.nvenc)
+  // la ventana se abre ya; FFmpeg y la GPU se comprueban mientras carga
+  envReady = checkEnv().then((e) => {
+    env = e
+    setJobsNvenc(e.nvenc)
+  })
   onJobUpdate((j) => send('job:update', j))
   createWindow()
+  cleanTemp()
 })
 
 app.on('window-all-closed', () => app.quit())
+app.on('will-quit', killAll) // en Windows FFmpeg seguiría trabajando sin la app
 
 // ---------------- IPC ----------------
-ipcMain.handle('app:env', () => ({
+ipcMain.handle('app:env', async () => (await envReady, {
   ...env,
   whisper: existsSync(whisperModel()),
   rnnoise: existsSync(rnnoiseModel()),
@@ -175,6 +206,7 @@ ipcMain.handle('app:env', () => ({
 
 ipcMain.handle('app:close-now', () => {
   if (win) {
+    if (exportsRunning() && dialog.showMessageBoxSync(win, { type: 'warning', message: 'Hay una exportación en marcha', detail: 'Si cierras ahora se cancelará.', buttons: ['Seguir exportando', 'Cerrar y cancelar'], defaultId: 0, cancelId: 0 }) === 0) return
     ;(win as any).__forceClose = true
     win.close()
   }
@@ -194,23 +226,36 @@ ipcMain.handle('dialog:save', async (_e, opts: { title?: string; defaultPath?: s
   return r.canceled ? null : r.filePath
 })
 
+// proxies en segundo plano, de dos en dos (uno solo no aprovecha la CPU; más dejaría la interfaz sin aire)
+const pending: Asset[] = []
+let workers = 0
+function processQueue() {
+  while (workers < 2 && pending.length) {
+    const a = pending.shift()!
+    workers++
+    void envReady
+      .then(() => processAsset(a, env.nvenc, { onProgress: (x) => send('asset:progress', { id: a.id, progress: x }) }))
+      .then((done) => send('asset:update', done))
+      .finally(() => {
+        workers--
+        processQueue()
+      })
+  }
+}
+
 ipcMain.handle('media:import', async (_e, paths: string[]) => {
-  const assets: Asset[] = []
-  for (const p of paths) {
+  const found = await Promise.all(paths.map(async (p) => {
     try {
-      const a = await probeAsset(p)
-      assets.push(a)
+      return await probeAsset(p)
     } catch (e) {
       send('toast', { kind: 'error', text: `No se pudo leer ${basename(p)}: ${String((e as Error).message).slice(0, 200)}` })
+      return null
     }
-  }
-  // procesa proxies en segundo plano, de uno en uno
-  void (async () => {
-    for (const a of assets) {
-      const done = await processAsset(a, env.nvenc, { onProgress: (x) => send('asset:progress', { id: a.id, progress: x }) })
-      send('asset:update', done)
-    }
-  })()
+  }))
+  const assets = found.filter((a): a is Asset => !!a)
+  // primero lo rápido (fotos y audio): se puede usar enseguida
+  pending.push(...assets.filter((a) => a.kind !== 'video'), ...assets.filter((a) => a.kind === 'video'))
+  processQueue()
   return assets
 })
 
@@ -230,23 +275,29 @@ ipcMain.handle('media:waveform', (_e, file: string) => {
 
 ipcMain.handle('project:save', (_e, file: string, data: string) => {
   if (file === watched) lastWritten = data
-  writeFileSync(file, data, 'utf8')
+  writeSafe(file, data)
   return true
 })
 
-ipcMain.handle('project:load', (_e, file: string) => readFileSync(file, 'utf8'))
+ipcMain.handle('project:load', (_e, file: string) => readText(file))
 
-ipcMain.handle('project:autosave', (_e, data: string) => {
-  const d = join(app.getPath('userData'), 'autosave')
-  mkdirSync(d, { recursive: true })
-  writeFileSync(join(d, 'ultimo.vproj'), data, 'utf8')
+const autosaveFile = () => join(app.getPath('userData'), 'autosave', 'ultimo.vproj')
+
+/** Autoguardado del trabajo sin guardar; null = ya está guardado (o descartado) y no hay nada que recuperar. */
+ipcMain.handle('project:autosave', (_e, data: string | null) => {
+  if (process.env.EDITOR_E2E) return true // las pruebas no tocan el autoguardado de la persona
+  if (data === null) {
+    rmSync(autosaveFile(), { force: true })
+    return true
+  }
+  mkdirSync(join(app.getPath('userData'), 'autosave'), { recursive: true })
+  writeSafe(autosaveFile(), data)
   return true
 })
 
 ipcMain.handle('project:recover', () => {
   if (process.env.EDITOR_E2E) return null // las pruebas automáticas empiezan siempre limpias
-  const f = join(app.getPath('userData'), 'autosave', 'ultimo.vproj')
-  return existsSync(f) ? readFileSync(f, 'utf8') : null
+  return existsSync(autosaveFile()) ? readText(autosaveFile()) : null
 })
 
 ipcMain.handle('export:start', (_e, project: Project, reqs: ExportRequest[]) => enqueue(project, reqs))
@@ -256,10 +307,11 @@ ipcMain.handle('frame:render', async (_e, project: Project, outputId: string, t:
   const file = target ?? join(jobsDir(), `frame_${Date.now()}.png`)
   // fotograma suelto: usa el vídeo estabilizado si ya está en caché, sin lanzar Gyroflow
   const prep = await prepareSources(structuredClone(project), { cachedOnly: true })
-  const envB = { tmpDir: jobsDir(), fontsDir: fontsDir(), rnnoiseModel: rnnoiseModel(), jobId: `frame_${Date.now()}`, sources: { video: prep.video } }
+  const envB = { tmpDir: jobsDir(), fontsDir: fontsDir(), rnnoiseModel: rnnoiseModel(), jobId: `frame_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, sources: { video: prep.video } }
   const b = buildFrame(project, outputId, t, file, envB)
   for (const f of b.files) writeFileSync(f.path, f.content, 'utf8')
   const r = await run('ffmpeg', b.args)
+  for (const f of b.files) rmSync(f.path, { force: true })
   if (r.code !== 0) {
     writeFileSync(join(jobsDir(), 'frame_last.log'), JSON.stringify(b.args) + '\n\n' + r.stderr)
     throw new Error(r.stderr.split('\n').filter((l) => /error|invalid|failed/i.test(l)).slice(-5).join('\n') || r.stderr.slice(-800))

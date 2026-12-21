@@ -1,11 +1,11 @@
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { Eye, EyeOff, Volume2, VolumeX, Lock, Unlock, Plus, Trash2, ZoomIn, ZoomOut, Scissors, Magnet } from 'lucide-react'
-import type { Clip, Project, Track, TrackKind } from '@shared/types'
+import type { Asset, Clip, Cue, Project, Track, TrackKind } from '@shared/types'
 import { clipDuration, clipEnd } from '@shared/anim'
 import { newTrack, TRANSITIONS } from '@shared/defaults'
 import { getState, useStore } from '../store'
 import { api, fmtTime, mediaUrl } from '../api'
-import { addAssetClip, deleteClips, EPS, findClip, freeSpot, projectEnd, setTransition, sortClips, splitClip } from '../ops'
+import { addAssetClip, deleteClips, EPS, findClip, fixTransitions, freeSpot, projectEnd, setTransition, splitAtPlayhead, trimStart } from '../ops'
 
 const HEAD_W = 150
 const RULER_H = 26
@@ -65,6 +65,9 @@ interface DragState {
   orig: Record<string, { start: number; in: number; out: number; track: string }>
   trackIdx: number
   moved: boolean
+  /** Al recortar: hasta dónde llegan los clips vecinos (contando lo que se solapan en una transición). */
+  min: number
+  max: number
 }
 
 function snapTargets(p: Project, exclude: string[], time: number): number[] {
@@ -73,22 +76,21 @@ function snapTargets(p: Project, exclude: string[], time: number): number[] {
   return pts
 }
 
-const ClipView = memo(function ClipView({ c, track, zoom, selected, project }: { c: Clip; track: Track; zoom: number; selected: boolean; project: Project }) {
-  const a = c.assetId ? project.assets.find((x) => x.id === c.assetId) : undefined
+const ClipView = memo(function ClipView({ c, a, kind, zoom, selected, output }: { c: Clip; a?: Asset; kind: TrackKind; zoom: number; selected: boolean; output: string }) {
   const dur = clipDuration(c)
   const w = Math.max(2, dur * zoom)
-  const h = rowH(track.kind) - 6
+  const h = rowH(kind) - 6
   const kfTimes = new Set<number>()
-  const tr = c.framing[project.activeOutput] ?? c.transform
+  const tr = c.framing[output] ?? c.transform
   for (const pr of Object.values(tr)) for (const k of pr.keys ?? []) kfTimes.add(Math.round(k.t * 100) / 100)
   if (c.view360) for (const pr of [c.view360.yaw, c.view360.pitch, c.view360.roll, c.view360.fov]) for (const k of pr.keys ?? []) kfTimes.add(Math.round(k.t * 100) / 100)
-  const cls = `clip ${track.kind} ${selected ? 'sel' : ''} ${c.kind === 'text' ? 'text' : ''} ${a?.status === 'processing' ? 'proc' : ''} ${a?.status === 'error' ? 'err' : ''}`
+  const cls = `clip ${kind} ${selected ? 'sel' : ''} ${c.kind === 'text' ? 'text' : ''} ${a?.status === 'processing' ? 'proc' : ''} ${a?.status === 'error' ? 'err' : ''}`
   const stripW = 160 * (h / 90)
   return (
     <div className={cls} data-clip={c.id} style={{ left: c.start * zoom, width: w, height: h }}>
-      {track.kind === 'video' && a?.thumb && <div className="strip" style={{ backgroundImage: `url("${mediaUrl(a.thumb)}")`, backgroundSize: `${stripW * 10}px ${h}px` }} />}
+      {kind === 'video' && a?.thumb && <div className="strip" style={{ backgroundImage: `url("${mediaUrl(a.thumb)}")`, backgroundSize: `${stripW * 10}px ${h}px` }} />}
       {a?.hasAudio && a.waveform && !c.audio.muted && (
-        <Wave file={a.waveform} from={c.in} to={c.out} speed={c.speed} width={w} height={track.kind === 'audio' ? h - 16 : 18} color={track.kind === 'audio' ? '#7fd3a6' : 'rgba(255,255,255,.55)'} />
+        <Wave file={a.waveform} from={c.in} to={c.out} speed={c.speed} width={w} height={kind === 'audio' ? h - 16 : 18} color={kind === 'audio' ? '#7fd3a6' : 'rgba(255,255,255,.55)'} />
       )}
       <div className="clip-label">
         {c.transitionIn && <span className="tr-badge" title={`Transición: ${c.transitionIn.type}`}>⧓</span>}
@@ -97,7 +99,7 @@ const ClipView = memo(function ClipView({ c, track, zoom, selected, project }: {
         {c.kind === 'text' ? c.text?.content : c.label ?? a?.name}
       </div>
       {c.transitionIn && <div className="tr-zone" style={{ width: c.transitionIn.duration * zoom }} />}
-      {track.kind === 'audio' && !!a?.beats?.length && (
+      {kind === 'audio' && !!a?.beats?.length && (
         <svg className="beats" width={w} height={h}>
           {a.beats.filter((b) => b >= c.in && b <= c.out).map((b, i) => {
             const x = ((b - c.in) / c.speed) * zoom
@@ -111,6 +113,35 @@ const ClipView = memo(function ClipView({ c, track, zoom, selected, project }: {
       <div className="h-l" data-trim="L" />
       <div className="h-r" data-trim="R" />
     </div>
+  )
+})
+
+/** Regla y subtítulos: con vídeos largos son miles de elementos, así que solo se rehacen si cambian de verdad. */
+const Ruler = memo(function Ruler({ zoom, end, fps }: { zoom: number; end: number; fps: number }) {
+  const step = zoom > 150 ? 0.5 : zoom > 60 ? 1 : zoom > 25 ? 2 : zoom > 10 ? 5 : 10
+  const ticks: number[] = []
+  for (let t = 0; t <= end; t += step) ticks.push(t)
+  return <>{ticks.map((t) => <span key={t} className="tick" style={{ left: t * zoom }}>{Number.isInteger(t) ? fmtTime(t, fps).slice(0, 5) : ''}</span>)}</>
+})
+
+const Cues = memo(function Cues({ cues, zoom }: { cues: Cue[]; zoom: number }) {
+  return (
+    <>
+      {cues.map((c) => {
+        const txt = c.words.map((w) => w.text).join(' ')
+        return (
+          <div key={c.id} className="cue" style={{ left: c.start * zoom, width: Math.max(2, (c.end - c.start) * zoom) }} title={txt}
+            onPointerDown={(e) => {
+              e.stopPropagation()
+              getState().set({ leftTab: 'subtitles' })
+              getState().setTime(c.start)
+              setTimeout(() => window.dispatchEvent(new CustomEvent('focus-cue', { detail: c.id })), 50) // el panel puede tener que abrirse
+            }}>
+            {txt}
+          </div>
+        )
+      })}
+    </>
   )
 })
 
@@ -136,7 +167,10 @@ export function Timeline() {
   const [guide, setGuide] = useState<number | null>(null)
   const fps = project.fps
   const end = Math.max(projectEnd(project), ...project.subtitles.cues.map((c) => c.end), 10)
-  const width = (end + 30) * zoom
+  // de 10 en 10 s: así la regla no se rehace a cada píxel de un arrastre
+  const span = Math.ceil(end / 10) * 10 + 30
+  const width = span * zoom
+  const assets = useMemo(() => new Map(project.assets.map((a) => [a.id, a])), [project.assets])
 
   const rows: { track: Track; top: number; h: number }[] = []
   let y = RULER_H
@@ -185,7 +219,17 @@ export function Timeline() {
       const ff = findClip(s.project, cid)
       if (ff) orig[cid] = { start: ff.clip.start, in: ff.clip.in, out: ff.clip.out, track: ff.track.id }
     }
-    drag.current = { kind: trim === 'L' ? 'trimL' : trim === 'R' ? 'trimR' : 'move', ids, x0: e.clientX, y0: e.clientY, orig, trackIdx: rowAt(e.clientY), moved: false }
+    let min = 0
+    let max = Infinity
+    if (trim) {
+      const c = f.clip
+      for (const x of f.track.clips) {
+        if (x.id === id) continue
+        if (x.start < c.start) min = Math.max(min, clipEnd(x) - (c.transitionIn?.duration ?? 0))
+        else max = Math.min(max, x.start + (x.transitionIn?.duration ?? 0))
+      }
+    }
+    drag.current = { min, max, kind: trim === 'L' ? 'trimL' : trim === 'R' ? 'trimR' : 'move', ids, x0: e.clientX, y0: e.clientY, orig, trackIdx: rowAt(e.clientY), moved: false }
     ;(e.currentTarget as Element).setPointerCapture(e.pointerId)
     s.beginGesture()
   }
@@ -208,13 +252,14 @@ export function Timeline() {
       else if (b.hit !== null) ns = b.t - leadDur
       setGuide(a.hit ?? b.hit)
       ns = Math.round(ns * fps) / fps
-      const delta = ns - o.start
+      // el grupo se mueve entero: nadie pasa de 0 ni cambia la distancia entre clips
+      const delta = Math.max(ns - o.start, -Math.min(...d.ids.map((x) => d.orig[x].start)))
       const ri = rowAt(e.clientY)
       s.live((p) => {
         for (const cid of d.ids) {
           const f = findClip(p, cid)
           if (!f) continue
-          f.clip.start = Math.max(0, d.orig[cid].start + delta)
+          f.clip.start = d.orig[cid].start + delta
           // cambio de pista (solo arrastre simple)
           if (d.ids.length === 1 && ri >= 0) {
             const target = p.tracks[ri]
@@ -241,6 +286,7 @@ export function Timeline() {
           const sn = doSnap(endT, [id])
           if (sn.hit !== null) endT = sn.t
           setGuide(sn.hit)
+          endT = Math.min(endT, Math.max(d.max, o.start + minDur))
           let out = o.in + (endT - o.start) * c.speed
           if (!unlimited && a) out = Math.min(out, a.duration)
           c.out = Math.max(o.in + minDur * c.speed, out)
@@ -249,21 +295,10 @@ export function Timeline() {
           const sn = doSnap(ns, [id])
           if (sn.hit !== null) ns = sn.t
           setGuide(sn.hit)
-          ns = Math.max(0, Math.min(ns, o.start + (o.out - o.in) / c.speed - minDur))
-          let nin = o.in + (ns - o.start) * c.speed
-          if (unlimited) {
-            c.start = ns
-            c.out = o.out - (ns - o.start) * c.speed
-            c.in = 0
-            if (c.out < minDur) c.out = minDur
-          } else {
-            if (nin < 0) {
-              nin = 0
-              ns = o.start - o.in / c.speed
-            }
-            c.start = ns
-            c.in = nin
-          }
+          const end = o.start + (o.out - o.in) / c.speed
+          ns = Math.min(Math.max(ns, d.min), end - minDur)
+          if (!unlimited) ns = Math.max(ns, o.start - o.in / c.speed) // no hay más vídeo antes
+          trimStart(c, ns, unlimited)
         }
       })
     }
@@ -275,25 +310,28 @@ export function Timeline() {
     setGuide(null)
     if (!d) return
     const s = getState()
-    if (d.moved && d.kind === 'move') {
+    if (d.moved) {
       // resolver solapes: los clips que caen encima de otros se colocan en el primer hueco libre
       s.live((p) => {
+        const touched = new Set<Track>()
         for (const cid of d.ids) {
           const f = findClip(p, cid)
           if (!f) continue
+          touched.add(f.track)
+          if (d.kind !== 'move') continue
           const c = f.clip
-          const others = f.track.clips.filter((x) => x.id !== cid && !d.ids.includes(x.id))
-          const hit = others.some((o) => clipEnd(o) > c.start + EPS && o.start < clipEnd(c) - EPS)
-          if (hit) {
+          const others = f.track.clips.filter((x) => !d.ids.includes(x.id))
+          const hits = others.filter((o) => clipEnd(o) > c.start + EPS && o.start < clipEnd(c) - EPS)
+          // un solape de transición (con el anterior o con el siguiente) no es un choque
+          const real = hits.filter((o) => !(c.transitionIn && o.start < c.start && clipEnd(o) - c.start <= c.transitionIn.duration + 0.05) && !(o.transitionIn && o.start > c.start && clipEnd(c) - o.start <= o.transitionIn.duration + 0.05))
+          if (real.length) {
             c.transitionIn = undefined
             c.start = freeSpot({ ...f.track, clips: others }, c.start, clipDuration(c))
           }
-          if (c.transitionIn) {
-            const prev = others.filter((o) => o.start < c.start).sort((a, b) => b.start - a.start)[0]
-            if (!prev || Math.abs(clipEnd(prev) - (c.start + c.transitionIn.duration)) > 0.05) c.transitionIn = undefined
-          }
-          sortClips(f.track)
         }
+        touched.forEach(fixTransitions)
+        // las pistas de origen también: un clip que se ha ido deja sin pareja a la transición del siguiente
+        for (const cid of d.ids) p.tracks.filter((t) => t.id === d.orig[cid]?.track).forEach(fixTransitions)
       })
     }
     s.endGesture()
@@ -345,6 +383,7 @@ export function Timeline() {
     if (e.dataTransfer.files.length) {
       const paths = Array.from(e.dataTransfer.files).map((f) => api.pathForFile(f)).filter(Boolean)
       const assets = await api.importMedia(paths)
+      if (!assets.length) return
       let pos = t
       s.commit((p) => {
         for (const a of assets) {
@@ -382,22 +421,8 @@ export function Timeline() {
     const t = newTrack(kind, n)
     if (kind === 'audio') p.tracks.push(t)
     else if (kind === 'text') p.tracks.unshift(t)
-    else p.tracks.splice(p.tracks.findIndex((x) => x.kind === 'video'), 0, t)
+    else p.tracks.splice(p.tracks.filter((x) => x.kind === 'text').length, 0, t) // encima de las de vídeo, debajo de los textos
   })
-
-  // marcas de la regla
-  const step = zoom > 150 ? 0.5 : zoom > 60 ? 1 : zoom > 25 ? 2 : zoom > 10 ? 5 : 10
-  const ticks: number[] = []
-  for (let t = 0; t <= end + 30; t += step) ticks.push(t)
-
-  const splitAtPlayhead = () => {
-    const s = getState()
-    const t = s.time
-    s.commit((p) => {
-      const targets = s.selection.length ? s.selection : p.tracks.filter((tr) => !tr.locked).flatMap((tr) => tr.clips.filter((c) => t > c.start && t < clipEnd(c)).map((c) => c.id))
-      for (const id of targets) splitClip(p, id, t)
-    })
-  }
 
   return (
     <div className="timeline">
@@ -424,9 +449,7 @@ export function Timeline() {
           <div className="track-row ruler-row" style={{ top: 0, height: RULER_H }}>
             <div className="track-head" style={{ width: HEAD_W }} />
             <div className="ruler" style={{ width }} onPointerDown={onBgPointerDown}>
-              {ticks.map((t) => (
-                <span key={t} className="tick" style={{ left: t * zoom }}>{Number.isInteger(t) ? fmtTime(t, fps).slice(0, 5) : ''}</span>
-              ))}
+              <Ruler zoom={zoom} end={span} fps={fps} />
             </div>
           </div>
           {rows.map(({ track, top, h }) => (
@@ -445,9 +468,9 @@ export function Timeline() {
                 )}
               </div>
               <div className={`track-lane ${track.locked ? 'locked' : ''} ${track.hidden ? 'hidden' : ''}`} style={{ width }} onPointerDown={onBgPointerDown}>
-                <div className="clips" onPointerDown={onClipPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}>
+                <div className="clips" onPointerDown={onClipPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp} onLostPointerCapture={onPointerUp}>
                   {track.clips.map((c) => (
-                    <ClipView key={c.id} c={c} track={track} zoom={zoom} selected={selection.includes(c.id)} project={project} />
+                    <ClipView key={c.id} c={c} a={c.assetId ? assets.get(c.assetId) : undefined} kind={track.kind} zoom={zoom} selected={selection.includes(c.id)} output={project.activeOutput} />
                   ))}
                 </div>
               </div>
@@ -459,17 +482,7 @@ export function Timeline() {
               <button className="ib xs" title="Mostrar/ocultar subtítulos" onClick={() => getState().commit((p) => { p.subtitles.enabled = !p.subtitles.enabled })}>{project.subtitles.enabled ? <Eye size={13} /> : <EyeOff size={13} />}</button>
             </div>
             <div className="track-lane" style={{ width }} onPointerDown={onBgPointerDown}>
-              {project.subtitles.cues.map((c) => (
-                <div key={c.id} className="cue" style={{ left: c.start * zoom, width: Math.max(2, (c.end - c.start) * zoom) }} title={c.words.map((w) => w.text).join(' ')}
-                  onPointerDown={(e) => {
-                    e.stopPropagation()
-                    getState().set({ leftTab: 'subtitles' })
-                    getState().setTime(c.start)
-                    window.dispatchEvent(new CustomEvent('focus-cue', { detail: c.id }))
-                  }}>
-                  {c.words.map((w) => w.text).join(' ')}
-                </div>
-              ))}
+              <Cues cues={project.subtitles.cues} zoom={zoom} />
             </div>
           </div>
           {guide !== null && <div className="snap-guide" style={{ left: HEAD_W + guide * zoom, height: totalH }} />}

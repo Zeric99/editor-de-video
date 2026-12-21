@@ -46,7 +46,7 @@ El editor tiene una **CLI** que permite a una IA analizar material, montar y exp
   - **Montaje con música**: `cutToBeat: { "every": 2 }` (cada 2 golpes). Solo ajusta clips sin `keep`.
   - Voz limpia y giroscopio se procesan al exportar; la primera vez tardan más, luego quedan en caché. Si falta el programa, `render` lo avisa y usa una alternativa más simple.
 - **Sin emojis** en textos: las fuentes no los tienen.
-- **Velocidad**: `editor doctor` dice si la GPU codifica (NVENC). Si no, va por CPU: 1080p va más o menos a tiempo real o algo mejor. Usa `frames` y `--range` para iterar rápido y exporta completo al final.
+- **Velocidad**: `editor doctor` dice si la GPU codifica (NVENC). Si no, va por CPU, repartiendo el vídeo en tramos: 1080p suele ir más rápido que el tiempo real. Usa `frames` y `--range` para iterar rápido y exporta completo al final.
 - **Errores de receta**: el mensaje lista cada campo malo y las opciones válidas. Corrige y repite.
 
 ## Ejemplo mínimo

@@ -23,9 +23,11 @@ async function getDetector() {
 function seek(v: HTMLVideoElement, t: number) {
   return new Promise<void>((res) => {
     const h = () => {
+      clearTimeout(timer)
       v.removeEventListener('seeked', h)
       res()
     }
+    const timer = setTimeout(h, 5000) // un archivo dañado no puede dejarlo esperando para siempre
     v.addEventListener('seeked', h)
     v.currentTime = t
   })
@@ -78,6 +80,8 @@ export async function autoReframe(clipId: string, onProgress: (x: number) => voi
   const keysX: Keyframe[] = []
   const keysY: Keyframe[] = []
   let lastX = Infinity
+  let lastY = Infinity
+  let held: number | null = null // última muestra sin cambios
   s.commit((p) => {
     const cl = findClip(p, clipId)!.clip
     if (!cl.framing[out.id]) cl.framing[out.id] = structuredClone(cl.transform)
@@ -90,13 +94,26 @@ export async function autoReframe(clipId: string, onProgress: (x: number) => voi
     // límites para no dejar bordes negros
     const maxX = Math.max(0, (w - out.width) / 2 / out.width)
     const maxY = Math.max(0, (h - out.height) / 2 / out.height)
+    const add = (t: number, x: number, y: number) => {
+      keysX.push({ t, v: Math.round(x * 1000) / 1000, ease: 'easeInOut' })
+      keysY.push({ t, v: Math.round(y * 1000) / 1000, ease: 'easeInOut' })
+    }
     for (const q of sm) {
-      const x = Math.max(-maxX, Math.min(maxX, ((0.5 - q.cx) * w) / out.width))
-      const y = Math.max(-maxY, Math.min(maxY, ((0.5 - q.cy) * h) / out.height))
-      if (Math.abs(x - lastX) < 0.01 && keysX.length) continue
+      // la cara se mide en la imagen entera; el encuadre cuenta desde lo que queda tras el recorte
+      const fx = (q.cx - c.crop.left) / (1 - c.crop.left - c.crop.right)
+      const fy = (q.cy - c.crop.top) / (1 - c.crop.top - c.crop.bottom)
+      const x = Math.max(-maxX, Math.min(maxX, ((0.5 - fx) * w) / out.width))
+      const y = Math.max(-maxY, Math.min(maxY, ((0.5 - fy) * h) / out.height))
+      if (keysX.length && Math.abs(x - lastX) < 0.01 && Math.abs(y - lastY) < 0.01) {
+        held = q.t
+        continue
+      }
+      // tras un rato quieto, el movimiento empieza ahora y no desde el keyframe anterior
+      if (held !== null) add(held, lastX, lastY)
+      held = null
       lastX = x
-      keysX.push({ t: q.t, v: Math.round(x * 1000) / 1000, ease: 'easeInOut' })
-      keysY.push({ t: q.t, v: Math.round(y * 1000) / 1000, ease: 'easeInOut' })
+      lastY = y
+      add(q.t, x, y)
     }
     tr.x = { value: keysX[0].v, keys: keysX }
     tr.y = { value: keysY[0].v, keys: keysY }

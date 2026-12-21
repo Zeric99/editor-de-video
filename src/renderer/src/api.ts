@@ -27,7 +27,8 @@ interface Api {
   waveform(file: string): Promise<number[]>
   saveProject(file: string, data: string): Promise<boolean>
   loadProject(file: string): Promise<string>
-  autosave(data: string): Promise<boolean>
+  /** null = no hay nada pendiente de guardar */
+  autosave(data: string | null): Promise<boolean>
   recover(): Promise<string | null>
   initialFile(): Promise<{ path: string; data: string } | null>
   watchProject(file: string | null): Promise<void>

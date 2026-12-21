@@ -5,7 +5,34 @@ export interface RunOpts {
   duration?: number // para calcular progreso
   onProgress?: (p: number, outTime: number, speed: number) => void
   onStderr?: (line: string) => void
-  signal?: { child?: ChildProcess; cancelled?: boolean }
+  signal?: Signal
+}
+
+/** Cancelación de un trabajo que puede tener varios procesos a la vez. */
+export interface Signal {
+  cancelled?: boolean
+  children?: Set<ChildProcess>
+}
+
+export function abort(s: Signal) {
+  s.cancelled = true
+  for (const c of s.children ?? []) c.kill('SIGKILL')
+}
+
+// En Windows los procesos hijos sobreviven a la app: hay que matarlos al cerrar.
+const alive = new Set<ChildProcess>()
+export function killAll() {
+  for (const c of alive) c.kill('SIGKILL')
+}
+function track(c: ChildProcess, s?: Signal) {
+  alive.add(c)
+  if (s) (s.children ??= new Set()).add(c)
+  const off = () => {
+    alive.delete(c)
+    s?.children?.delete(c)
+  }
+  c.on('close', off)
+  c.on('error', off)
 }
 
 export interface RunResult {
@@ -30,17 +57,27 @@ function resolveBin(bin: string) {
 export function run(bin: 'ffmpeg' | 'ffprobe' | string, args: string[], opts: RunOpts = {}): Promise<RunResult> {
   bin = resolveBin(bin)
   return new Promise((resolve) => {
-    const child = spawn(bin, args, { windowsHide: true })
-    if (opts.signal) opts.signal.child = child
+    if (opts.signal?.cancelled) return resolve({ code: -1, stderr: 'cancelled', stdout: '' })
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn(bin, args, { windowsHide: true })
+    } catch (e) {
+      return resolve({ code: -1, stderr: String(e), stdout: '' })
+    }
+    track(child, opts.signal)
+    // setEncoding junta los caracteres partidos entre dos trozos (acentos en rutas)
+    child.stdout!.setEncoding('utf8')
+    child.stderr!.setEncoding('utf8')
     let stderr = ''
     let stdout = ''
     let buf = ''
     let lastOut = 0
     let speed = 0
-    child.stdout.on('data', (d: Buffer) => {
-      const s = d.toString()
-      stdout += s.length < 1e6 ? s : ''
-      if (!opts.onProgress) return
+    child.stdout!.on('data', (s: string) => {
+      if (!opts.onProgress) {
+        stdout += s
+        return
+      }
       buf += s
       const lines = buf.split('\n')
       buf = lines.pop() ?? ''
@@ -57,10 +94,10 @@ export function run(bin: 'ffmpeg' | 'ffprobe' | string, args: string[], opts: Ru
         }
       }
     })
-    child.stderr.on('data', (d: Buffer) => {
-      const s = d.toString()
+    child.stderr!.on('data', (s: string) => {
       stderr += s
-      if (stderr.length > 400000) stderr = stderr.slice(-200000)
+      // los silencios y escenas se leen de aquí: en vídeos largos son muchos
+      if (stderr.length > 32e6) stderr = stderr.slice(-16e6)
       opts.onStderr?.(s)
     })
     child.on('error', (e) => resolve({ code: -1, stderr: String(e), stdout }))
@@ -72,6 +109,7 @@ export async function runBuffer(bin: string, args: string[]): Promise<Buffer> {
   bin = resolveBin(bin)
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { windowsHide: true })
+    track(child)
     const chunks: Buffer[] = []
     let err = ''
     child.stdout.on('data', (d: Buffer) => chunks.push(d))

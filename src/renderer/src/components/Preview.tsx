@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Pause, Play, SkipBack, SkipForward, ChevronLeft, ChevronRight, ScanEye, Shield } from 'lucide-react'
+import type { Project } from '@shared/types'
 import { clipEnd } from '@shared/anim'
 import { buildAss } from '@shared/ass'
 import { SAFE_ZONES } from '@shared/defaults'
@@ -11,10 +12,18 @@ import { findClip, projectEnd } from '../ops'
 import { editableTransform, setPropAt } from '../kf'
 import { evalProp } from '@shared/anim'
 
+/** Código de tiempo aparte: es lo único de React que cambia en cada fotograma al reproducir. */
+function Timecode({ fps, total }: { fps: number; total: number }) {
+  const time = useStore((s) => s.time)
+  return <span className="tc">{fmtTime(time, fps)} <span className="dim">/ {fmtTime(total, fps)}</span></span>
+}
+
+const endOf = (p: Project) => p.subtitles.cues.reduce((m, c) => Math.max(m, c.end), projectEnd(p))
+
 export function Preview() {
   const project = useStore((s) => s.project)
-  const time = useStore((s) => s.time)
   const playing = useStore((s) => s.playing)
+  const time = useStore((s) => (s.playing ? -1 : s.time)) // reproduciendo, la preview se dibuja sin pasar por React
   const quality = useStore((s) => s.previewQuality)
   const showSafe = useStore((s) => s.showSafe)
   const selection = useStore((s) => s.selection)
@@ -71,9 +80,12 @@ export function Preview() {
     const s = getState()
     const o = s.project.outputs.find((x) => x.id === s.project.activeOutput) ?? s.project.outputs[0]
     c.setOutput(o, s.previewQuality)
-    c.sync(s.project, s.time, s.playing)
-    c.draw(s.project, s.time)
-    subs.current?.render(s.time, o.width, o.height)
+    // justo al final no hay ningún clip debajo del cabezal: se enseña el último fotograma, no negro
+    const end = projectEnd(s.project)
+    const t = end > 0 && Math.abs(s.time - end) < 1e-3 ? end - 0.5 / s.project.fps : s.time
+    c.sync(s.project, t, s.playing)
+    c.draw(s.project, t)
+    subs.current?.render(t, o.width, o.height)
   }
 
   useEffect(() => {
@@ -88,11 +100,13 @@ export function Preview() {
     }
     let raf = 0
     let last = performance.now()
-    const end = Math.max(projectEnd(getState().project), ...getState().project.subtitles.cues.map((c) => c.end), 0)
+    let known = getState().project
+    let end = endOf(known)
     const loop = (now: number) => {
       const dt = (now - last) / 1000
       last = now
       const s = getState()
+      if (s.project !== known) end = endOf((known = s.project)) // se puede editar mientras suena
       let t = s.time + dt
       if (t >= end) {
         t = end
@@ -106,7 +120,7 @@ export function Preview() {
     return () => cancelAnimationFrame(raf)
   }, [playing])
 
-  useEffect(() => setRealFrame(null), [time, project])
+  useEffect(() => setRealFrame(null), [time, project, playing])
 
   // ---- gizmo de transformación ----
   const sel = selection.length === 1 ? findClip(project, selection[0]) : null
@@ -182,7 +196,7 @@ export function Preview() {
     if (!selClip) return
     const s = getState()
     const tl = s.time - selClip.start
-    s.commit((p) => {
+    s.merging(`rueda-${selClip.id}`, () => s.commit((p) => {
       const c = findClip(p, selClip.id)?.clip
       if (!c) return
       if (c.view360 && selAsset?.is360 && !e.shiftKey) {
@@ -191,10 +205,10 @@ export function Preview() {
         const tr = editableTransform(c, out.id)
         setPropAt(tr.scale, tl, Math.max(0.02, evalProp(tr.scale, tl) * (e.deltaY > 0 ? 0.95 : 1.05)))
       }
-    })
+    }))
   }
 
-  const total = Math.max(projectEnd(project), ...project.subtitles.cues.map((c) => c.end), 0)
+  const total = endOf(project)
   const fps = project.fps
   const s = getState
   const safe = out.width < out.height ? SAFE_ZONES.vertical : SAFE_ZONES.horizontal
@@ -214,8 +228,8 @@ export function Preview() {
 
   return (
     <div className="preview">
-      <div className="stage" ref={stageRef} onPointerDown={() => s().select([])}>
-        <div className="surface" ref={surfRef} style={{ width: box.w, height: box.h }} onWheel={onWheel} onPointerMove={onPointerMove} onPointerUp={onPointerUp}>
+      <div className="stage" ref={stageRef} onPointerDown={() => (s().playing ? s().setPlaying(false) : s().select([]))}>
+        <div className="surface" ref={surfRef} style={{ width: box.w, height: box.h }} onWheel={onWheel} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp} onLostPointerCapture={onPointerUp}>
           <canvas ref={canvasRef} className="layer" />
           <canvas ref={subsRef} className="layer subs" />
           {realFrame && <img className="layer real" src={realFrame} onClick={() => setRealFrame(null)} title="Fotograma renderizado por FFmpeg (clic para cerrar)" />}
@@ -247,7 +261,7 @@ export function Preview() {
         <button className="ib play" title="Reproducir / pausa (Espacio)" onClick={() => s().setPlaying(!s().playing)}>{playing ? <Pause size={18} /> : <Play size={18} />}</button>
         <button className="ib" title="Fotograma siguiente (→)" onClick={() => s().setTime(s().time + 1 / fps)}><ChevronRight size={16} /></button>
         <button className="ib" title="Final (Fin)" onClick={() => s().setTime(total)}><SkipForward size={16} /></button>
-        <span className="tc">{fmtTime(time, fps)} <span className="dim">/ {fmtTime(total, fps)}</span></span>
+        <Timecode fps={fps} total={total} />
         <span className="grow" />
         <span className="dim small">{out.width}×{out.height}</span>
         <select value={quality} onChange={(e) => s().set({ previewQuality: Number(e.target.value) })} title="Calidad de la preview">

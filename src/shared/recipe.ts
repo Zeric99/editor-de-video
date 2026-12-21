@@ -182,11 +182,13 @@ function toProp(v: Animatable | undefined, where: string, errs: string[], base?:
   v.forEach((k, i) => {
     if (Array.isArray(k)) {
       const t = parseTime(k[0] as Time, `${where}[${i}]`, errs)
-      if (t !== undefined) keys.push({ t, v: Number(k[1]), ease: 'easeInOut' })
+      if (!isFinite(Number(k[1])) || k[1] === null) errs.push(`${where}[${i}]: falta el valor del keyframe ([t, valor])`)
+      else if (t !== undefined) keys.push({ t, v: Number(k[1]), ease: 'easeInOut' })
     } else if (k && typeof k === 'object') {
       const t = parseTime(k.t, `${where}[${i}].t`, errs)
       const ease = oneOf<Ease>(k.ease ?? 'easeInOut', ['linear', 'easeIn', 'easeOut', 'easeInOut', 'hold'], `${where}[${i}].ease`, errs) ?? 'easeInOut'
-      if (t !== undefined) keys.push({ t, v: Number(k.v), ease })
+      if (!isFinite(Number(k.v)) || k.v === null) errs.push(`${where}[${i}].v: falta el valor del keyframe`)
+      else if (t !== undefined) keys.push({ t, v: Number(k.v), ease })
     }
   })
   keys.sort((a, b) => a.t - b.t)
@@ -421,8 +423,12 @@ export function compileRecipe(r: Recipe, input: CompileInput): CompileResult {
       if (j > 0) {
         // los trozos de keep no repiten animaciones de entrada/salida
         c.anim.in = { ...c.anim.in, type: 'none' }
+        c.audio.fadeIn = 0
       }
-      if (j < pieces.length - 1) c.anim.out = { ...c.anim.out, type: 'none' }
+      if (j < pieces.length - 1) {
+        c.anim.out = { ...c.anim.out, type: 'none' }
+        c.audio.fadeOut = 0
+      }
       c.start = Math.max(0, c.start)
       if (grid && rc.beat !== false && !rc.keep?.length) {
         const end = snapEnd(c.start, c.start + d, grid, a.kind === 'image', Math.max(0.3, (c.transitionIn?.duration ?? 0) + 0.2))
@@ -496,6 +502,9 @@ export function compileRecipe(r: Recipe, input: CompileInput): CompileResult {
     if (rt.anim) c.text!.anim = oneOf<TextAnim>(rt.anim, TEXT_ANIM_IDS, `${where}.anim`, errs) ?? c.text!.anim
     c.out = parseTime(rt.dur, `${where}.dur`, errs) ?? 3
     c.transform = applyTransform(c.transform, rt, where, errs)
+    // los textos no se mueven con keyframes ni con animIn/animOut: se animan con "anim"
+    if (['x', 'y', 'scale', 'rotation', 'opacity'].some((k) => Array.isArray(rt[k as keyof RecipeTransform]))) warnings.push(`${where}: los textos no admiten keyframes; se usa el primer valor (para animarlos: "anim")`)
+    if (rt.animIn !== undefined || rt.animOut !== undefined) warnings.push(`${where}: animIn/animOut no hacen nada en los textos; usa "anim" (${TEXT_ANIM_IDS.join(', ')})`)
     if (rt.framing) for (const [oid, fr] of Object.entries(rt.framing)) c.framing[oid] = applyTransform(structuredClone(c.transform), fr, `${where}.framing.${oid}`, errs)
     const ai = animSpec(rt.animIn, `${where}.animIn`, errs)
     if (ai) c.anim.in = ai
@@ -516,6 +525,7 @@ export function compileRecipe(r: Recipe, input: CompileInput): CompileResult {
     let tout = parseTime(ra.out, `${where}.out`, errs) ?? (dur !== undefined ? tin + dur : a.duration)
     tout = Math.min(tout, a.duration)
     const until = dur !== undefined || ra.out !== undefined ? Infinity : videoEnd // por defecto no pasa del final del vídeo
+    if (tin < 0 || tin >= a.duration || tout - tin < 0.05) return errs.push(`${where}: el tramo in=${tin} out=${tout.toFixed(2)} no tiene audio (el archivo dura ${a.duration.toFixed(2)} s)`)
     let first = true
     do {
       const c = newMediaClip(a, start, 'audio')
@@ -524,12 +534,14 @@ export function compileRecipe(r: Recipe, input: CompileInput): CompileResult {
       c.audio.muted = !a.hasAudio
       c.audio.volume = ra.volume ?? 1
       c.audio.fadeIn = first ? ra.fadeIn ?? 0 : 0
-      c.audio.fadeOut = ra.fadeOut ?? 0
       c.label = a.name
       placeAudio(p, c)
       start = clipEnd(c)
       first = false
-    } while (ra.loop && start < videoEnd - 0.05)
+      const more = ra.loop && start < videoEnd - 0.05
+      if (!more) c.audio.fadeOut = ra.fadeOut ?? 0 // el fundido final, solo en la última vuelta
+      if (!more) break
+    } while (true)
   })
 
   // ---- subtítulos (estilo; las palabras las pone la CLI)

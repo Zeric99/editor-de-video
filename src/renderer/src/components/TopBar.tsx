@@ -13,8 +13,15 @@ export async function saveProject(as = false) {
     file = await api.saveDialog({ title: 'Guardar proyecto', defaultPath: `${s.project.name}.vproj`, filters: [{ name: 'Proyecto', extensions: ['vproj'] }] })
     if (!file) return false
   }
-  await api.saveProject(file, JSON.stringify(s.project))
-  s.set({ filePath: file, dirty: false })
+  const saved = getState().project // lo último, por si se editó con el diálogo abierto
+  try {
+    await api.saveProject(file, JSON.stringify(saved))
+  } catch (e) {
+    s.toast(`No se pudo guardar: ${(e as Error).message}`, 'error')
+    return false
+  }
+  s.set({ filePath: file, dirty: getState().project !== saved })
+  void api.autosave(null)
   s.toast('Proyecto guardado', 'ok')
   return true
 }

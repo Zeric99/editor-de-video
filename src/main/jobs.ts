@@ -1,10 +1,10 @@
-import { writeFileSync, existsSync, renameSync, unlinkSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import type { ExportRequest, JobInfo, Project } from '../shared/types'
 import { EXPORT_PRESETS, uid } from '../shared/defaults'
-import { buildExport, cpuFallback } from '../shared/builder'
 import { buildSrt } from '../shared/ass'
-import { run } from './ffmpeg'
+import { abort, run, type Signal } from './ffmpeg'
+import { RenderError, moveFile, renderProject } from './render'
 import { fontsDir, jobsDir, rnnoiseModel, spatialMediaDir } from './paths'
 import { prepareSources } from './prepare'
 
@@ -12,7 +12,7 @@ interface Job {
   info: JobInfo
   project: Project
   req: ExportRequest
-  signal: { child?: import('node:child_process').ChildProcess; cancelled?: boolean }
+  signal: Signal
 }
 
 const queue: Job[] = []
@@ -21,6 +21,21 @@ let notify: (j: JobInfo) => void = () => {}
 
 export function onJobUpdate(fn: (j: JobInfo) => void) {
   notify = fn
+}
+
+export const exportsRunning = () => queue.length
+
+/** Borra temporales viejos (tramos de exportaciones interrumpidas, fotogramas de prueba). */
+export function cleanTemp(maxAgeHours = 48) {
+  const limit = Date.now() - maxAgeHours * 3600e3
+  for (const f of readdirSync(jobsDir())) {
+    const file = join(jobsDir(), f)
+    try {
+      if (statSync(file).mtimeMs < limit) rmSync(file, { recursive: true, force: true })
+    } catch {
+      /* en uso */
+    }
+  }
 }
 
 let nvencOk = true
@@ -45,9 +60,9 @@ export function enqueue(project: Project, reqs: ExportRequest[]): JobInfo[] {
 export function cancel(id: string) {
   const j = queue.find((x) => x.info.id === id)
   if (!j) return
-  j.signal.cancelled = true
-  j.signal.child?.kill('SIGKILL')
+  abort(j.signal)
   if (j.info.status === 'queued') {
+    queue.splice(queue.indexOf(j), 1)
     j.info.status = 'cancelled'
     notify(j.info)
   }
@@ -56,9 +71,11 @@ export function cancel(id: string) {
 async function inject360(file: string): Promise<string | null> {
   const tmp = file.replace(/(\.\w+)$/, '_360tmp$1')
   const r = await run('python', ['-I', join(spatialMediaDir(), 'spatialmedia'), '-i', file, tmp])
-  if (r.code !== 0 || !existsSync(tmp)) return (r.stderr || r.stdout || 'spatialmedia falló').slice(-600)
-  unlinkSync(file)
-  renameSync(tmp, file)
+  if (r.code !== 0 || !existsSync(tmp)) {
+    rmSync(tmp, { force: true })
+    return (r.stderr || r.stdout || 'spatialmedia falló').slice(-600)
+  }
+  moveFile(tmp, file)
   return null
 }
 
@@ -66,7 +83,7 @@ export interface ExportOpts {
   jobId?: string
   onProgress?: (p: number, etaSec?: number) => void
   onLog?: (msg: string) => void
-  signal?: { child?: import('node:child_process').ChildProcess; cancelled?: boolean }
+  signal?: Signal
 }
 
 /** Exporta un proyecto a un archivo (lo usan la cola de la app y la CLI). Devuelve un mensaje informativo o ''. */
@@ -80,29 +97,25 @@ export async function exportProject(project: Project, req: ExportRequest, opts: 
   const prep = await prepareSources(project, { onLog: opts.onLog, signal })
   if (signal.cancelled) throw new Error('cancelled')
   const env = { tmpDir: jobsDir(), fontsDir: fontsDir(), rnnoiseModel: rnnoiseModel(), jobId, sources: { video: prep.video, audio: prep.audio } }
-  const b = buildExport(project, req, preset, env)
-  for (const f of b.files) writeFileSync(f.path, f.content, 'utf8')
-  // sin NVENC usable (driver/FFmpeg incompatibles) se va directo a CPU, sin intento fallido
-  const args = b.usesNvenc && !nvencOk ? cpuFallback(b.args) : b.args
-  writeFileSync(join(jobsDir(), `${jobId}.args.json`), JSON.stringify(args, null, 1))
+  mkdirSync(dirname(req.file), { recursive: true })
   const t0 = Date.now()
-  const onProgress = (p: number) => {
-    const el = (Date.now() - t0) / 1000
-    opts.onProgress?.(p, p > 0.02 ? Math.round((el / p) * (1 - p)) : undefined)
-  }
-  let r = await run('ffmpeg', args, { duration: b.duration, onProgress, signal })
-  if (signal.cancelled) throw new Error('cancelled')
-  if (r.code !== 0 && b.usesNvenc && nvencOk) {
-    opts.onLog?.('NVENC falló, reintentando con codificador por software...')
-    r = await run('ffmpeg', cpuFallback(b.args), { duration: b.duration, onProgress, signal })
+  try {
+    await renderProject(project, req, preset, env, {
+      signal,
+      nvenc: nvencOk,
+      onLog: opts.onLog,
+      onProgress: (p) => {
+        const el = (Date.now() - t0) / 1000
+        opts.onProgress?.(p, p > 0.02 ? Math.round((el / p) * (1 - p)) : undefined)
+      }
+    })
+  } catch (e) {
     if (signal.cancelled) throw new Error('cancelled')
-  }
-  if (r.code !== 0) {
-    writeFileSync(join(jobsDir(), `${jobId}.log`), r.stderr)
-    throw new Error(r.stderr.split('\n').filter((l) => /error|invalid|failed|no such/i.test(l)).slice(-6).join('\n') || r.stderr.slice(-1200))
+    if (e instanceof RenderError) writeFileSync(join(jobsDir(), `${jobId}.log`), e.stderr)
+    throw e
   }
   if (req.sidecarSrt && project.subtitles.cues.length) {
-    writeFileSync(req.file.replace(/\.\w+$/, '.srt'), buildSrt(project), 'utf8')
+    writeFileSync(req.file.replace(/\.\w+$/, '.srt'), buildSrt(project, req.range), 'utf8')
   }
   const o = project.outputs.find((x) => x.id === req.outputId)
   const notes = [...prep.warnings]
@@ -150,6 +163,7 @@ async function pump() {
         if (j.info.status === 'error') j.info.error = msg.slice(-1500)
       }
       notify(j.info)
+      queue.splice(queue.indexOf(j), 1) // no retener copias de proyectos ya exportados
     }
   } finally {
     running = false

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { getState, useStore } from '../store'
 
 export function Section({ title, children, right, defaultOpen = true }: { title: string; children: ReactNode; right?: ReactNode; defaultOpen?: boolean }) {
@@ -31,8 +31,15 @@ export function Row({ label, children, hint }: { label: string; children: ReactN
 export function Slider({ value, min, max, step = 0.01, onChange, format, kf }: {
   value: number; min: number; max: number; step?: number; onChange: (v: number) => void; format?: (v: number) => string; kf?: ReactNode
 }) {
-  const [txt, setTxt] = useState<string | null>(null)
+  const id = useId()
   const dragging = useRef(false)
+  const done = () => {
+    if (!dragging.current) return
+    dragging.current = false
+    getState().endGesture()
+  }
+  // si el panel se cierra a mitad de arrastre, el gesto no puede quedarse abierto
+  useEffect(() => done, [])
   return (
     <span className="slider">
       <input
@@ -45,77 +52,71 @@ export function Slider({ value, min, max, step = 0.01, onChange, format, kf }: {
           dragging.current = true
           getState().beginGesture()
         }}
-        onPointerUp={() => {
-          dragging.current = false
-          getState().endGesture()
+        onPointerUp={(e) => {
+          done()
+          e.currentTarget.blur() // devuelve el teclado a los atajos (Espacio, S...)
         }}
-        onChange={(e) => onChange(Number(e.target.value))}
-      />
-      <input
-        className="num"
-        value={txt ?? (format ? format(value) : String(Math.round(value * 1000) / 1000))}
-        onFocus={(e) => {
-          setTxt(String(Math.round(value * 1000) / 1000))
-          e.target.select()
-        }}
-        onChange={(e) => setTxt(e.target.value)}
-        onBlur={() => {
-          if (txt !== null) {
-            const v = Number(txt.replace(',', '.'))
-            if (Number.isFinite(v)) {
-              getState().beginGesture()
-              onChange(v)
-              getState().endGesture()
-            }
-          }
-          setTxt(null)
-        }}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
-          e.stopPropagation()
+        onLostPointerCapture={done}
+        onPointerCancel={done}
+        onChange={(e) => {
+          const v = Number(e.target.value)
+          if (dragging.current) onChange(v)
+          else getState().merging(id, () => onChange(v)) // con las flechas del teclado
         }}
       />
+      <NumField value={value} min={min} max={max} step={step} onChange={onChange} format={format} />
       {kf}
     </span>
   )
 }
 
-export function NumInput({ value, onChange, step = 0.1, min, max, width = 64 }: { value: number; onChange: (v: number) => void; step?: number; min?: number; max?: number; width?: number }) {
+const tidy = (v: number) => String(Math.round(v * 1000) / 1000)
+
+/** Campo numérico: solo cambia el valor si se escribe otro; flechas arriba/abajo suben y bajan un paso. */
+function NumField({ value, onChange, step, min, max, width, format }: { value: number; onChange: (v: number) => void; step: number; min?: number; max?: number; width?: number; format?: (v: number) => string }) {
+  const id = useId()
   const [txt, setTxt] = useState<string | null>(null)
+  const orig = useRef('')
+  const clamp = (v: number) => Math.max(min ?? -Infinity, Math.min(max ?? Infinity, v))
+  const parse = () => (txt === null || !txt.trim() ? NaN : Number(txt.replace(',', '.').replace(/[^\d.eE+-]/g, '')))
   return (
     <input
       className="num"
-      style={{ width }}
-      value={txt ?? String(Math.round(value * 1000) / 1000)}
+      style={width ? { width } : undefined}
+      value={txt ?? (format ? format(value) : tidy(value))}
       onFocus={(e) => {
-        setTxt(String(Math.round(value * 1000) / 1000))
+        orig.current = tidy(value)
+        setTxt(orig.current)
         e.target.select()
       }}
       onChange={(e) => setTxt(e.target.value)}
       onBlur={() => {
-        if (txt !== null) {
-          let v = Number(txt.replace(',', '.'))
-          if (Number.isFinite(v)) {
-            if (min !== undefined) v = Math.max(min, v)
-            if (max !== undefined) v = Math.min(max, v)
-            onChange(v)
-          }
-        }
+        const v = parse()
+        if (txt !== orig.current && Number.isFinite(v)) onChange(clamp(v))
         setTxt(null)
       }}
       onKeyDown={(e) => {
-        if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
-        if (e.key === 'ArrowUp') onChange(value + step)
-        if (e.key === 'ArrowDown') onChange(value - step)
         e.stopPropagation()
+        if (e.key === 'Enter') e.currentTarget.blur()
+        if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return
+        e.preventDefault()
+        const from = parse()
+        const v = clamp(Math.round(((Number.isFinite(from) ? from : value) + (e.key === 'ArrowUp' ? step : -step)) * 1e6) / 1e6)
+        orig.current = tidy(v)
+        setTxt(orig.current)
+        getState().merging(id, () => onChange(v))
       }}
     />
   )
 }
 
+export function NumInput({ value, onChange, step = 0.1, min, max, width = 64 }: { value: number; onChange: (v: number) => void; step?: number; min?: number; max?: number; width?: number }) {
+  return <NumField value={value} onChange={onChange} step={step} min={min} max={max} width={width} />
+}
+
 export function Select<T extends string>({ value, options, onChange }: { value: T; options: { id: T; name: string }[]; onChange: (v: T) => void }) {
   return (
-    <select value={value} onChange={(e) => onChange(e.target.value as T)}>
+    <select value={value} onChange={(e) => { onChange(e.target.value as T); e.target.blur() }}>
       {options.map((o) => (
         <option key={o.id} value={o.id}>
           {o.name}
@@ -135,17 +136,17 @@ export function Toggle({ value, onChange, label }: { value: boolean; onChange: (
 }
 
 export function Color({ value, onChange }: { value: string; onChange: (v: string) => void }) {
-  return <input type="color" value={value} onChange={(e) => onChange(e.target.value.toUpperCase())} />
+  const id = useId()
+  return <input type="color" value={value} onChange={(e) => getState().merging(id, () => onChange(e.target.value.toUpperCase()))} />
 }
 
+/** Texto en vivo: cada pulsación se aplica (se ve en la preview) y una ráfaga seguida es un solo paso de deshacer. */
 export function TextInput({ value, onChange, placeholder, area }: { value: string; onChange: (v: string) => void; placeholder?: string; area?: boolean }) {
-  const [v, setV] = useState(value)
-  useEffect(() => setV(value), [value])
+  const id = useId()
   const props = {
-    value: v,
+    value,
     placeholder,
-    onChange: (e: any) => setV(e.target.value),
-    onBlur: () => v !== value && onChange(v),
+    onChange: (e: any) => getState().merging(id, () => onChange(e.target.value)),
     onKeyDown: (e: any) => {
       e.stopPropagation()
       if (e.key === 'Enter' && !area) (e.target as HTMLInputElement).blur()

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { Film, Type, Blend, Captions, Wand2, Upload, Music, Image as ImageIcon, Globe, Trash2 } from 'lucide-react'
 import type { Asset, Cue, SubtitleStyle } from '@shared/types'
 import { clipEnd } from '@shared/anim'
@@ -186,7 +186,7 @@ function SubtitleStyleEditor({ st }: { st: SubtitleStyle }) {
   )
 }
 
-function CueRow({ cue, active }: { cue: Cue; active: boolean }) {
+const CueRow = memo(function CueRow({ cue, active }: { cue: Cue; active: boolean }) {
   const [txt, setTxt] = useState(cue.words.map((w) => w.text).join(' '))
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => setTxt(cue.words.map((w) => w.text).join(' ')), [cue])
@@ -221,7 +221,7 @@ function CueRow({ cue, active }: { cue: Cue; active: boolean }) {
       <div className="cue-t" onClick={() => s().setTime(cue.start)}>
         {fmtTime(cue.start)}
         <span className="cue-tools">
-          <NumInput value={Math.round(cue.start * 100) / 100} step={0.05} width={52} onChange={(v) => s().commit((p) => { const c = p.subtitles.cues.find((x) => x.id === cue.id)!; const d = v - c.start; c.start += d; c.end += d; c.words.forEach((w) => { w.start += d; w.end += d }) })} />
+          <NumInput value={Math.round(cue.start * 100) / 100} min={0} step={0.05} width={52} onChange={(v) => s().commit((p) => { const c = p.subtitles.cues.find((x) => x.id === cue.id)!; const d = v - c.start; c.start += d; c.end += d; c.words.forEach((w) => { w.start += d; w.end += d }); p.subtitles.cues.sort((x, y) => x.start - y.start) })} />
           <button className="ib xs" title="Borrar" onClick={() => s().commit((p) => { p.subtitles.cues = p.subtitles.cues.filter((x) => x.id !== cue.id) })}><Trash2 size={12} /></button>
         </span>
       </div>
@@ -233,15 +233,21 @@ function CueRow({ cue, active }: { cue: Cue; active: boolean }) {
       </div>
     </div>
   )
+})
+
+/** Barra de la tarea en curso (se actualiza sola, sin redibujar el panel). */
+function BusyBar() {
+  const v = useStore((s) => s.busyProgress)
+  return <Progress value={v} />
 }
 
 function SubtitlesPanel() {
   const subs = useStore((s) => s.project.subtitles)
   const env = useStore((s) => s.env)
   const busy = useStore((s) => s.busy)
-  const busyProgress = useStore((s) => s.busyProgress)
   const selection = useStore((s) => s.selection)
-  const time = useStore((s) => s.time)
+  // solo cambia al pasar de una frase a otra, no en cada fotograma
+  const activeCue = useStore((s) => s.project.subtitles.cues.find((c) => s.time >= c.start && s.time < c.end)?.id)
   const [scope, setScope] = useState<'all' | 'sel'>('all')
   const s = getState
   const generate = async () => {
@@ -250,6 +256,7 @@ function SubtitlesPanel() {
     st.set({ busy: 'Transcribiendo con Whisper…', busyProgress: 0 })
     try {
       const cues = await api.transcribe(st.project, scope === 'sel' ? st.selection : null, subs.language)
+      if (!cues.length) return st.toast('No se ha entendido ninguna voz. Tus subtítulos no se han tocado.', 'info')
       st.commit((p) => {
         if (scope === 'sel') {
           const lo = Math.min(...cues.map((c) => c.start)), hi = Math.max(...cues.map((c) => c.end))
@@ -272,7 +279,7 @@ function SubtitlesPanel() {
         <Row label="Idioma"><Select value={subs.language} options={[{ id: 'es', name: 'Español' }, { id: 'en', name: 'Inglés' }, { id: 'ca', name: 'Catalán' }, { id: 'pt', name: 'Portugués' }, { id: 'fr', name: 'Francés' }, { id: 'it', name: 'Italiano' }, { id: 'de', name: 'Alemán' }, { id: 'auto', name: 'Detectar' }]} onChange={(v) => s().commit((p) => { p.subtitles.language = v })} /></Row>
         <Row label="De"><Select value={scope} options={[{ id: 'all', name: 'Todo el vídeo (voz)' }, { id: 'sel', name: `Clips seleccionados (${selection.length})` }]} onChange={setScope} /></Row>
         <Btn kind="primary" onClick={generate} disabled={!!busy}>Generar subtítulos</Btn>
-        {busy && <Progress value={busyProgress} />}
+        {busy && <BusyBar />}
       </Section>
       <Section title="Estilo">
         <div className="subpresets">
@@ -295,7 +302,7 @@ function SubtitlesPanel() {
         </span>
       }>
         <div className="cues">
-          {subs.cues.map((c) => <CueRow key={c.id} cue={c} active={time >= c.start && time < c.end} />)}
+          {subs.cues.map((c) => <CueRow key={c.id} cue={c} active={c.id === activeCue} />)}
           {!subs.cues.length && <div className="hint">Todavía no hay subtítulos.</div>}
         </div>
       </Section>
@@ -336,10 +343,12 @@ function ToolsPanel() {
         <div className="btns">
           <Btn disabled={!!busy} onClick={async () => {
             if (!needClip() || !asset?.hasAudio) return s().toast('El clip necesita audio', 'info')
-            s().set({ busy: 'Analizando silencios…' })
+            s().set({ busy: 'Analizando silencios…', busyProgress: 0 })
             try {
               const sil = await api.silences(srcPath, sel!.clip.in, sel!.clip.out, db, minDur)
               setFound({ clipId: sel!.clip.id, silences: sil })
+            } catch (e) {
+              s().toast(`No se pudieron analizar los silencios: ${String((e as Error).message).slice(0, 300)}`, 'error')
             } finally { s().set({ busy: null }) }
           }}>Analizar</Btn>
           {found && <Btn kind="primary" onClick={() => {
@@ -355,13 +364,15 @@ function ToolsPanel() {
         <Row label="Sensibilidad"><Slider value={sceneTh} min={0.1} max={0.8} onChange={setSceneTh} /></Row>
         <Btn disabled={!!busy} onClick={async () => {
           if (!needClip() || asset!.kind !== 'video') return
-          s().set({ busy: 'Detectando escenas…' })
+          s().set({ busy: 'Detectando escenas…', busyProgress: 0 })
           try {
             const times = await api.scenes(asset!.proxy ?? srcPath, sel!.clip.in, sel!.clip.out, sceneTh)
             const c = sel!.clip
             const tl = times.map((x) => c.start + (x - c.in) / c.speed).filter((x) => x > c.start + 0.2 && x < clipEnd(c) - 0.2)
             s().commit((p) => splitAtTimes(p, c.id, tl))
             s().toast(`${tl.length} cortes de escena`, 'ok')
+          } catch (e) {
+            s().toast(`No se pudieron detectar escenas: ${String((e as Error).message).slice(0, 300)}`, 'error')
           } finally { s().set({ busy: null }) }
         }}>Dividir</Btn>
       </Section>
@@ -398,7 +409,7 @@ function ToolsPanel() {
         <div className="small">NVENC (GPU): {env?.nvenc ? 'sí' : 'no'} · Whisper: {env?.whisper ? 'sí' : 'no'} · RNNoise: {env?.rnnoise ? 'sí' : 'no'}</div>
         {!!env?.missing.length && <div className="small err">Filtros que faltan: {env.missing.join(', ')}</div>}
       </Section>
-      {busy && <div className="busy">{busy} <Progress value={useStore.getState().busyProgress} /></div>}
+      {busy && <div className="busy">{busy} <BusyBar /></div>}
     </div>
   )
 }

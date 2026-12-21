@@ -140,10 +140,10 @@ Los mismos campos que un clip, excepto `keep` y `transition`, más `at`, que es 
 | `style` | `{ "font", "size", "color", "bold", "outline", "outlineColor", "shadow", "box", "boxColor", "align", "uppercase" }` |
 | `font`, `size`, `color` | atajos de `style`. Fuentes: Montserrat, Anton, Bebas Neue, Poppins, Poppins Black. `size` en px sobre 1080 de ancho |
 | `anim` | `none`, `fade`, `pop`, `slideUp`, `typewriter`, `bounce`, `zoom` |
-| `x`, `y`, `scale`, `rotation`, `opacity`, `framing`, `animIn`, `animOut` | como en los clips |
+| `x`, `y`, `scale`, `rotation`, `opacity`, `framing` | como en los clips, pero sin keyframes: los textos se animan con `anim` |
 
 ### Audio (`audio[]`)
-`src`, `at`, `in`, `out`, `dur`, `volume` (0..2), `fadeIn`, `fadeOut` y `loop`. Con `loop: true` la pista se repite hasta cubrir el vídeo. Si no se da `out`/`dur`, se corta al final del vídeo.
+`src`, `at`, `in`, `out`, `dur`, `volume` (0..2), `fadeIn`, `fadeOut` y `loop`. Con `loop: true` la pista se repite hasta cubrir el vídeo (`fadeIn` solo en la primera vuelta y `fadeOut` solo en la última). Si no se da `out`/`dur`, se corta al final del vídeo.
 
 ### Cortar al ritmo (`cutToBeat`)
 La CLI detecta el tempo y los golpes de la música (`editor beats musica.mp3` los muestra) y ajusta cada clip principal:

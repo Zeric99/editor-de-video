@@ -1,12 +1,12 @@
-import { existsSync, readFileSync, unlinkSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Clip, Cue, Project, Word } from '../shared/types'
-import { clipDuration, clipEnd } from '../shared/anim'
-import { fpath } from '../shared/builder'
+import { clipEnd } from '../shared/anim'
+import { buildAudio, fpath } from '../shared/builder'
 import { uid } from '../shared/defaults'
-import { run, runBuffer } from './ffmpeg'
+import { run, runBuffer, type RunResult } from './ffmpeg'
 import { BEAT_SR, detectBeatsPcm } from '../shared/beats'
-import { jobsDir, whisperModel } from './paths'
+import { jobsDir, rnnoiseModel, whisperModel } from './paths'
 
 /** Agrupa palabras en frases (cues). */
 export function wordsToCues(words: Word[]): Cue[] {
@@ -84,31 +84,33 @@ export async function transcribe(p: Project, clipIds: string[] | null, language:
     }
   }
   if (!clips.length) throw new Error('No hay clips con audio para transcribir (por defecto se usan los vídeos; selecciona un clip de audio para transcribirlo).')
-  const args: string[] = ['-hide_banner', '-y', '-nostats', '-progress', 'pipe:1']
-  const graph: string[] = []
-  const labels: string[] = []
   const t0 = Math.min(...clips.map((c) => c.start))
   const t1 = Math.max(...clips.map((c) => clipEnd(c)))
-  clips.forEach((c, i) => {
-    const a = p.assets.find((x) => x.id === c.assetId)!
-    args.push('-ss', String(c.in), '-t', String(c.out - c.in), '-i', a.raw360 ? a.raw360.files[0] : a.path)
-    const f = ['asetpts=PTS-STARTPTS', 'aresample=16000', 'aformat=channel_layouts=mono']
-    let s = c.speed
-    while (s > 2) { f.push('atempo=2'); s /= 2 }
-    while (s < 0.5) { f.push('atempo=0.5'); s /= 0.5 }
-    if (Math.abs(s - 1) > 1e-6) f.push(`atempo=${s}`)
-    f.push(`apad,atrim=duration=${clipDuration(c)}`)
-    const ms = Math.round((c.start - t0) * 1000)
-    if (ms > 0) f.push(`adelay=delays=${ms}:all=1`)
-    graph.push(`[${i}:a]${f.join(',')}[a${i}]`)
-    labels.push(`[a${i}]`)
-  })
+  // solo la voz elegida, sin música ni volumen: la mezcla va por tandas, así valen también montajes con cientos de cortes
+  const only: Project = {
+    ...p,
+    audio: { ...p.audio, ducking: false },
+    tracks: [{
+      ...p.tracks[0], kind: 'video', muted: false, hidden: false,
+      clips: clips.map((c) => ({ ...c, start: c.start - t0, transitionIn: undefined, audio: { ...c.audio, volume: 1, fadeIn: 0, fadeOut: 0, denoise: false, cleanVoice: 0 } }))
+    }]
+  }
+  const jobId = `voz_${Date.now()}`
+  const mix = buildAudio(only, 100, { tmpDir: jobsDir(), fontsDir: '', rnnoiseModel: rnnoiseModel(), jobId })
   const dest = join(jobsDir(), `whisper_${Date.now()}.json`)
   const lang = language || 'auto'
-  const input = labels.length > 1 ? `${labels.join('')}amix=inputs=${labels.length}:normalize=0,` : labels[0]
-  graph.push(`${input}silencedetect=n=-35dB:d=0.25,whisper=model=${fpath(model)}:language=${lang}:queue=8:max_len=1:format=json:destination=${fpath(dest)}[out]`)
-  args.push('-filter_complex', graph.join(';'), '-map', '[out]', '-f', 'null', '-')
-  const r = await run('ffmpeg', args, { duration: t1 - t0, onProgress: (x) => onProgress(x) })
+  const af = `aresample=16000,aformat=channel_layouts=mono,silencedetect=n=-35dB:d=0.25,whisper=model=${fpath(model)}:language=${lang}:queue=8:max_len=1:format=json:destination=${fpath(dest)}`
+  let r: RunResult
+  try {
+    for (const s of mix.stages) {
+      for (const f of s.files) writeFileSync(f.path, f.content, 'utf8')
+      const m = await run('ffmpeg', s.args)
+      if (m.code !== 0) throw new Error(m.stderr.slice(-1500))
+    }
+    r = await run('ffmpeg', ['-hide_banner', '-y', '-nostats', '-progress', 'pipe:1', '-i', mix.file, '-af', af, '-f', 'null', '-'], { duration: t1 - t0, onProgress: (x) => onProgress(x) })
+  } finally {
+    for (const s of mix.stages) for (const f of [s.file, ...s.files.map((x) => x.path)]) rmSync(f, { force: true })
+  }
   if (r.code !== 0) throw new Error(r.stderr.slice(-1500))
   if (!existsSync(dest)) return []
   const raw = readFileSync(dest, 'utf8')
@@ -163,7 +165,8 @@ export async function transcribe(p: Project, clipIds: string[] | null, language:
 
 /** Detecta silencios en [in,out] del archivo. Tiempos en segundos de la fuente. */
 export async function detectSilences(file: string, from: number, to: number, thresholdDb: number, minDur: number) {
-  const r = await run('ffmpeg', ['-hide_banner', '-nostats', '-ss', String(from), '-t', String(to - from), '-i', file, '-af', `silencedetect=n=${thresholdDb}dB:d=${minDur}`, '-f', 'null', '-'])
+  const r = await run('ffmpeg', ['-hide_banner', '-nostats', '-ss', String(from), '-t', String(to - from), '-i', file, '-vn', '-af', `silencedetect=n=${thresholdDb}dB:d=${minDur}`, '-f', 'null', '-'])
+  if (r.code !== 0) throw new Error(`No se pudo leer el audio: ${r.stderr.trim().split('\n').slice(-2).join(' ')}`)
   const out: { start: number; end: number }[] = []
   let cur: number | null = null
   for (const line of r.stderr.split('\n')) {
@@ -181,7 +184,8 @@ export async function detectSilences(file: string, from: number, to: number, thr
 
 /** Cambios de escena (tiempos de la fuente). */
 export async function detectScenes(file: string, from: number, to: number, threshold: number) {
-  const r = await run('ffmpeg', ['-hide_banner', '-nostats', '-ss', String(from), '-t', String(to - from), '-i', file, '-vf', `scale=320:-2,select='gt(scene,${threshold})',showinfo`, '-an', '-f', 'null', '-'])
+  const r = await run('ffmpeg', ['-hide_banner', '-nostats', '-hwaccel', 'auto', '-ss', String(from), '-t', String(to - from), '-i', file, '-vf', `scale=320:-2,select='gt(scene,${threshold})',showinfo`, '-an', '-f', 'null', '-'])
+  if (r.code !== 0) throw new Error(`No se pudo leer el vídeo: ${r.stderr.trim().split('\n').slice(-2).join(' ')}`)
   const times: number[] = []
   for (const line of r.stderr.split('\n')) {
     const m = line.match(/pts_time:\s*([\d.]+)/)

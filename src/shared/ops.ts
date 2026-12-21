@@ -74,59 +74,112 @@ export function addText(p: Project, start: number, content?: string): Clip {
   return c
 }
 
+/** Aplica `fn` al tiempo de todos los keyframes de un clip (transformación, encuadres por salida y cámara 360). */
+export function mapKeys(c: Clip, fn: (t: number) => number) {
+  const each = (o: object | undefined) => {
+    for (const pr of Object.values(o ?? {})) {
+      if (pr && Array.isArray(pr.keys)) for (const kf of pr.keys) kf.t = fn(kf.t)
+    }
+  }
+  each(c.transform)
+  for (const fr of Object.values(c.framing)) each(fr)
+  each(c.view360)
+}
+
+/** El clip empieza `d` segundos más tarde (o antes, si es negativo): los keyframes siguen sobre la misma imagen. */
+function shiftHead(c: Clip, d: number) {
+  mapKeys(c, (t) => t - d)
+  if (c.anim.loop.type === 'punchIn' && c.anim.loop.at !== undefined) c.anim.loop.at -= d
+}
+
+/** Fija el instante del punch-in (por defecto, la mitad del clip) antes de cambiar la duración. */
+function pinLoop(c: Clip) {
+  if (c.anim.loop.type === 'punchIn') c.anim.loop = { ...c.anim.loop, at: c.anim.loop.at ?? clipDuration(c) / 2 }
+}
+
+/** Mueve el borde izquierdo de un clip al instante `start` del timeline sin mover la imagen. */
+export function trimStart(c: Clip, start: number, still = c.kind === 'text') {
+  const d = start - c.start
+  pinLoop(c)
+  if (still) c.out -= d * c.speed // texto o foto: solo cambia lo que dura
+  else c.in = Math.max(0, c.in + d * c.speed)
+  c.start = start
+  shiftHead(c, d)
+}
+
 /** Divide un clip en el instante t del timeline. Devuelve el id de la segunda mitad. */
 export function splitClip(p: Project, id: string, t: number): string | null {
   const f = findClip(p, id)
   if (!f) return null
   const c = f.clip
   if (t <= c.start + EPS || t >= clipEnd(c) - EPS) return null
+  pinLoop(c)
   const src = c.in + (t - c.start) * c.speed
   const b: Clip = structuredClone(c)
   b.id = uid('clp')
   b.start = t
   b.in = src
   b.transitionIn = undefined
-  c.out = src
-  // las animaciones de salida se quedan en la segunda parte, las de entrada en la primera
+  // animación y fundido de entrada solo en la primera mitad; los de salida, solo en la segunda
   b.anim.in = { ...b.anim.in, type: 'none' }
+  b.audio.fadeIn = 0
+  shiftHead(b, t - c.start)
+  c.out = src
   c.anim.out = { ...c.anim.out, type: 'none' }
-  // desplaza keyframes de la segunda parte
-  const shift = t - c.start
-  const shiftKeys = (tr: Clip['transform']) => {
-    for (const k of Object.keys(tr) as (keyof typeof tr)[]) {
-      const pr = tr[k]
-      if (pr.keys) pr.keys = pr.keys.map((kf) => ({ ...kf, t: kf.t - shift }))
-    }
-  }
-  shiftKeys(b.transform)
-  for (const fr of Object.values(b.framing)) shiftKeys(fr)
-  if (b.view360) for (const k of ['yaw', 'pitch', 'roll', 'fov'] as const) {
-    const pr = b.view360[k]
-    if (pr.keys) pr.keys = pr.keys.map((kf) => ({ ...kf, t: kf.t - shift }))
-  }
-  if (b.text) b.text.content = c.text!.content
+  c.audio.fadeOut = 0
   f.track.clips.splice(f.index + 1, 0, b)
   return b.id
 }
 
+/** Ajusta las transiciones de una pista a lo que de verdad se solapan los clips (y quita las que ya no tocan). */
+export function fixTransitions(t: Track) {
+  sortClips(t)
+  t.clips.forEach((c, i) => {
+    if (!c.transitionIn) return
+    const prev = t.clips[i - 1]
+    const over = prev ? clipEnd(prev) - c.start : 0
+    if (over < 0.05) c.transitionIn = undefined
+    else if (Math.abs(over - c.transitionIn.duration) > EPS) c.transitionIn = { ...c.transitionIn, duration: Math.min(over, clipDuration(c)) }
+  })
+}
+
 export function deleteClips(p: Project, ids: string[], ripple: boolean) {
   for (const t of p.tracks) {
-    const removed = t.clips.filter((c) => ids.includes(c.id)).sort((a, b) => b.start - a.start)
-    for (const r of removed) {
-      const d = clipDuration(r)
-      const s = r.start
-      t.clips = t.clips.filter((c) => c.id !== r.id)
-      if (ripple) for (const c of t.clips) if (c.start >= s - EPS) c.start = Math.max(0, c.start - d)
-    }
-    // un clip que se queda sin anterior pierde su transición
+    if (!t.clips.some((c) => ids.includes(c.id))) continue
     sortClips(t)
-    t.clips.forEach((c, i) => {
-      if (c.transitionIn) {
-        const prev = t.clips[i - 1]
-        if (!prev || clipEnd(prev) < c.start + EPS) c.transitionIn = undefined
-      }
-    })
+    for (let i = t.clips.length - 1; i >= 0; i--) {
+      const r = t.clips[i]
+      if (!ids.includes(r.id)) continue
+      const prev = t.clips[i - 1]
+      const next = t.clips[i + 1]
+      // lo que se solapaba con los vecinos por las transiciones no es hueco: al cerrar, los vecinos quedan pegados
+      const over = (prev ? Math.max(0, clipEnd(prev) - r.start) : 0) + (next ? Math.max(0, clipEnd(r) - next.start) : 0)
+      t.clips.splice(i, 1)
+      if (next?.transitionIn) next.transitionIn = undefined
+      if (ripple) for (const c of t.clips.slice(i)) c.start = Math.max(0, c.start - (clipDuration(r) - over))
+    }
+    fixTransitions(t)
   }
+}
+
+/** Cambia la velocidad: los keyframes se estiran con el clip y los siguientes se recolocan para no solaparse. */
+export function setSpeed(p: Project, clipId: string, speed: number) {
+  const f = findClip(p, clipId)
+  if (!f || f.clip.kind === 'text' || !(speed > 0)) return
+  const { clip: c, track: t } = f
+  sortClips(t)
+  const oldEnd = clipEnd(c)
+  const ratio = c.speed / speed
+  pinLoop(c)
+  c.speed = speed
+  mapKeys(c, (x) => x * ratio)
+  if (c.anim.loop.type === 'punchIn' && c.anim.loop.at !== undefined) c.anim.loop.at *= ratio
+  const next = t.clips[t.clips.findIndex((x) => x.id === c.id) + 1]
+  if (!next) return
+  const end = clipEnd(c)
+  const d = next.start <= oldEnd + EPS ? end - oldEnd : Math.max(0, end - next.start)
+  if (d) shiftFrom(t, next.start, d, c.id)
+  fixTransitions(t)
 }
 
 /** Mueve los clips de una pista a partir de `from` (ripple). */
@@ -179,6 +232,11 @@ export function applySilenceCut(p: Project, clipId: string, silences: { start: n
   if (keeps.length <= 1 && keeps[0] && keeps[0].a === c.in && keeps[0].b === c.out) return 0
   const origDur = clipDuration(c)
   const t = f.track
+  // si el clip siguiente entra con transición empieza antes de que acabe este
+  sortClips(t)
+  const at = t.clips.findIndex((x) => x.id === c.id)
+  const later = t.clips.slice(at + 1)
+  pinLoop(c)
   const parts: Clip[] = []
   let pos = c.start
   keeps.forEach((k, i) => {
@@ -187,14 +245,24 @@ export function applySilenceCut(p: Project, clipId: string, silences: { start: n
     nc.in = k.a
     nc.out = k.b
     nc.start = pos
-    if (i > 0) nc.transitionIn = undefined
+    // cada trozo sigue enseñando lo mismo que antes; entradas, salidas y fundidos solo en los extremos
+    shiftHead(nc, (k.a - c.in) / c.speed)
+    if (i > 0) {
+      nc.transitionIn = undefined
+      nc.anim.in = { ...nc.anim.in, type: 'none' }
+      nc.audio.fadeIn = 0
+    }
+    if (i < keeps.length - 1) {
+      nc.anim.out = { ...nc.anim.out, type: 'none' }
+      nc.audio.fadeOut = 0
+    }
     pos += (k.b - k.a) / c.speed
     parts.push(nc)
   })
   const newDur = pos - c.start
-  t.clips.splice(f.index, 1, ...parts)
-  shiftFrom(t, c.start + origDur, newDur - origDur)
-  sortClips(t)
+  t.clips.splice(at, 1, ...parts)
+  for (const x of later) x.start = Math.max(0, x.start + newDur - origDur)
+  fixTransitions(t)
   return origDur - newDur
 }
 

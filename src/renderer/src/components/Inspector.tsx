@@ -7,7 +7,7 @@ import { AUTOZOOM_DEFAULT, autoZoomTrack } from '@shared/autozoom'
 import { beatGrid, clipBeats, snapTrackToBeats } from '@shared/beats'
 import { getState, useStore } from '../store'
 import { api, fmtTime } from '../api'
-import { deleteClips, findClip, setTransition } from '../ops'
+import { deleteClips, findClip, setSpeed, setTransition } from '../ops'
 import { editableTransform, keyAt, setEaseAt, setPropAt, toggleKey, clearKeys } from '../kf'
 import { Btn, Color, NumInput, Row, Section, Select, Slider, TextInput, Toggle } from './ui'
 
@@ -28,7 +28,8 @@ const EASES: { id: Ease; name: string }[] = [
 export function Inspector() {
   const project = useStore((s) => s.project)
   const selection = useStore((s) => s.selection)
-  const time = useStore((s) => s.time)
+  // al reproducir basta con refrescar los valores animados unas pocas veces por segundo
+  const time = useStore((s) => (s.playing ? Math.floor(s.time * 4) / 4 : s.time))
   if (selection.length > 1) {
     return (
       <div className="inspector">
@@ -90,7 +91,11 @@ function ClipInspector({ clip: c, project, time, trackKind }: { clip: Clip; proj
           <Row label="Alineación"><Select value={c.text.style.align} options={[{ id: 'left', name: 'Izquierda' }, { id: 'center', name: 'Centro' }, { id: 'right', name: 'Derecha' }]} onChange={(v) => s().commit((p) => { findClip(p, c.id)!.clip.text!.style.align = v })} /></Row>
           <Row label="Animación"><Select value={c.text.anim} options={TEXT_ANIMS} onChange={(v) => s().commit((p) => { findClip(p, c.id)!.clip.text!.anim = v })} /></Row>
           <Row label="Duración anim."><Slider value={c.text.animDuration} min={0.1} max={2} step={0.05} onChange={(v) => upd((cl) => (cl.text!.animDuration = v))} /></Row>
-          <Row label="Duración clip"><NumInput value={clipDuration(c)} min={0.1} onChange={(v) => s().commit((p) => { findClip(p, c.id)!.clip.out = v })} /> s</Row>
+          <Row label="Duración clip"><NumInput value={clipDuration(c)} min={0.1} onChange={(v) => s().commit((p) => {
+            const f = findClip(p, c.id)!
+            const next = Math.min(...f.track.clips.filter((x) => x.start > c.start).map((x) => x.start)) // hasta el texto siguiente
+            f.clip.out = f.clip.in + Math.min(v, next - c.start)
+          })} /> s</Row>
         </Section>
       )}
 
@@ -105,9 +110,9 @@ function ClipInspector({ clip: c, project, time, trackKind }: { clip: Clip; proj
         >
           <div className="hint">{ownFraming ? `Este clip tiene un encuadre distinto en ${out.name}.` : 'Encuadre compartido por todos los formatos. Activa "Propio" para encuadrar distinto en este formato.'}</div>
           {c.kind === 'media' && <Row label="Ajuste"><Select value={c.fit} options={[{ id: 'cover', name: 'Rellenar (recorta)' }, { id: 'contain', name: 'Encajar (bandas)' }]} onChange={(v) => s().commit((p) => { findClip(p, c.id)!.clip.fit = v })} /></Row>}
-          <Row label="Posición X"><Slider value={evalProp(tr.x, tl)} min={-1} max={1} onChange={(v) => setT('x', v)} kf={tp('x')} /></Row>
-          <Row label="Posición Y"><Slider value={evalProp(tr.y, tl)} min={-1} max={1} onChange={(v) => setT('y', v)} kf={tp('y')} /></Row>
-          <Row label="Escala"><Slider value={evalProp(tr.scale, tl)} min={0.05} max={4} onChange={(v) => setT('scale', v)} kf={tp('scale')} /></Row>
+          <Row label="Posición X"><Slider value={evalProp(tr.x, tl)} min={-1} max={1} onChange={(v) => setT('x', v)} kf={c.kind === 'media' ? tp('x') : undefined} /></Row>
+          <Row label="Posición Y"><Slider value={evalProp(tr.y, tl)} min={-1} max={1} onChange={(v) => setT('y', v)} kf={c.kind === 'media' ? tp('y') : undefined} /></Row>
+          <Row label="Escala"><Slider value={evalProp(tr.scale, tl)} min={0.05} max={4} onChange={(v) => setT('scale', v)} kf={c.kind === 'media' ? tp('scale') : undefined} /></Row>
           {c.kind === 'media' && <Row label="Rotación"><Slider value={evalProp(tr.rotation, tl)} min={-180} max={180} step={0.5} onChange={(v) => setT('rotation', v)} kf={tp('rotation')} /></Row>}
           <Row label="Opacidad"><Slider value={evalProp(tr.opacity, tl)} min={0} max={1} onChange={(v) => setT('opacity', v)} kf={c.kind === 'media' ? tp('opacity') : undefined} /></Row>
           {anyKeyHere && (
@@ -186,8 +191,8 @@ function ClipInspector({ clip: c, project, time, trackKind }: { clip: Clip; proj
       {c.kind === 'media' && (
         <Section title="Velocidad">
           <Row label="Velocidad">
-            <Select value={String(c.speed)} options={['0.25', '0.5', '0.75', '1', '1.25', '1.5', '2', '3', '4'].map((x) => ({ id: x, name: `${x}×` }))} onChange={(v) => s().commit((p) => { findClip(p, c.id)!.clip.speed = Number(v) })} />
-            <NumInput value={c.speed} min={0.1} max={8} step={0.05} onChange={(v) => s().commit((p) => { findClip(p, c.id)!.clip.speed = v })} width={52} />
+            <Select value={String(c.speed)} options={['0.25', '0.5', '0.75', '1', '1.25', '1.5', '2', '3', '4'].map((x) => ({ id: x, name: `${x}×` }))} onChange={(v) => s().commit((p) => { setSpeed(p, c.id, Number(v)) })} />
+            <NumInput value={c.speed} min={0.1} max={8} step={0.05} onChange={(v) => s().commit((p) => { setSpeed(p, c.id, v) })} width={52} />
           </Row>
         </Section>
       )}

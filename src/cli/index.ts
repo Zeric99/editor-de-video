@@ -1,7 +1,7 @@
 // CLI del editor: edición sin ventana, pensada para IAs y scripts.
 //   editor <comando> [args]   (editor.cmd en la raíz del proyecto, o: node out/cli/index.mjs)
 // Salida: datos en stdout (JSON con --json, si no texto compacto); progreso y avisos en stderr.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
@@ -9,13 +9,14 @@ import type { Asset, ExportRequest, Project } from '../shared/types'
 import { EXPORT_PRESETS, OUTPUT_PRESETS, newMediaClip, newProject } from '../shared/defaults'
 import { buildFrame, fpath, projectDuration } from '../shared/builder'
 import { parseSrt } from '../shared/ass'
-import { RecipeError, compileRecipe, describeProject, keepFromSilences, type Recipe, type SilenceOpts } from '../shared/recipe'
+import { RecipeError, compileRecipe, describeProject, keepFromSilences, parseTime, type Recipe, type SilenceOpts } from '../shared/recipe'
 import { configurePaths, deepFilterBin, fontsDir, gyroflowBin, jobsDir, rnnoiseModel, whisperModel, appRoot } from '../main/paths'
-import { checkEnv, ffmpegDir, run, setFfmpegDir } from '../main/ffmpeg'
+import { checkEnv, ffmpegDir, killAll, run, setFfmpegDir } from '../main/ffmpeg'
 import { probeAsset, processAsset } from '../main/media'
 import { detectBeats, detectScenes, detectSilences, transcribe } from '../main/ai'
 import { beatGrid } from '../shared/beats'
-import { exportProject, setJobsNvenc } from '../main/jobs'
+import { cleanTemp, exportProject, setJobsNvenc } from '../main/jobs'
+import { parallel } from '../main/render'
 import { prepareSources } from '../main/prepare'
 
 // ------------------------------------------------------------ arranque
@@ -27,6 +28,13 @@ configurePaths({ root: ROOT })
   if (existsSync(join(ffDir, 'ffmpeg.exe'))) setFfmpegDir(ffDir)
 }
 
+// si se corta la CLI (Ctrl+C, límite de tiempo de una IA), FFmpeg no se queda trabajando solo
+process.on('exit', killAll)
+for (const sg of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(sg, () => process.exit(130))
+
+/** JSON de un archivo (admite el BOM que añaden el Bloc de notas y PowerShell). */
+const readJson = (f: string) => JSON.parse(readFileSync(f, 'utf8').replace(/^\uFEFF/, ''))
+
 const argv = process.argv.slice(2)
 const cmd = argv[0]
 const pos: string[] = []
@@ -34,14 +42,22 @@ const flags: Record<string, string | true> = {}
 for (let i = 1; i < argv.length; i++) {
   const a = argv[i]
   if (a.startsWith('--')) {
-    const [k, v] = a.slice(2).split('=', 2)
+    const eq = a.indexOf('=')
+    const k = eq < 0 ? a.slice(2) : a.slice(2, eq)
+    const v = eq < 0 ? undefined : a.slice(eq + 1) // el valor puede llevar "="
     if (v !== undefined) flags[k] = v
     else if (argv[i + 1] !== undefined && !argv[i + 1].startsWith('--')) flags[k] = argv[++i]
     else flags[k] = true
   } else pos.push(a)
 }
 const flag = (k: string, def?: string) => (typeof flags[k] === 'string' ? (flags[k] as string) : def)
-const num = (k: string, def: number) => (flags[k] !== undefined ? Number(flags[k]) : def)
+/** Número o tiempo ("12.5", "1:02.5"). */
+function num(k: string, def: number): number {
+  if (flags[k] === undefined) return def
+  const errs: string[] = []
+  const v = parseTime(flags[k] === true ? '' : (flags[k] as string), `--${k}`, errs)
+  return v ?? fail(errs[0])
+}
 const JSON_OUT = !!flags.json
 const log = (...m: unknown[]) => process.stderr.write(m.map(String).join(' ') + '\n')
 const out = (data: unknown, text?: string) => {
@@ -103,7 +119,7 @@ async function loadRecipe(file: string, opts: { transcribe: boolean }): Promise<
   const baseDir = dirname(resolve(file))
   let r: Recipe
   try {
-    r = JSON.parse(readFileSync(file, 'utf8'))
+    r = readJson(file)
   } catch (e) {
     fail(`no se pudo leer la receta ${file}: ${(e as Error).message}`)
   }
@@ -131,9 +147,12 @@ async function loadRecipe(file: string, opts: { transcribe: boolean }): Promise<
     const a = assets.get(res(c.src))
     if (!a || !a.hasAudio) continue
     const o: SilenceOpts = typeof opt === 'object' ? opt : {}
-    const tin = typeof c.in === 'number' ? c.in : 0
-    const tout = typeof c.out === 'number' ? c.out : a.duration
-    const sil = await detectSilences(a.path, tin, tout, o.thresholdDb ?? -35, o.minSilence ?? 0.5)
+    const bad: string[] = []
+    const tin = Math.max(0, parseTime(c.in, `clips[${i}].in`, bad) ?? 0)
+    const dur = parseTime(c.dur, `clips[${i}].dur`, bad)
+    const tout = Math.min(a.duration, parseTime(c.out, `clips[${i}].out`, bad) ?? (dur !== undefined ? tin + dur : a.duration))
+    if (bad.length || tout - tin < 0.1) continue // compileRecipe explica el error
+    const sil = await detectSilences(a.raw360 ? a.raw360.files[0] : a.path, tin, tout, o.thresholdDb ?? -35, o.minSilence ?? 0.5)
     c.keep = keepFromSilences(tin, tout, sil, o.padding ?? 0.12)
     log(`clips[${i}]: ${sil.length} silencios → ${c.keep.length} tramos`)
   }
@@ -172,7 +191,7 @@ async function load(file: string, opts = { transcribe: true }): Promise<Loaded> 
   if (!file) fail('falta el archivo (receta .json o proyecto .vproj)')
   if (!existsSync(file)) fail(`no existe: ${file}`)
   const ext = extname(file).toLowerCase()
-  if (ext === '.vproj') return { project: JSON.parse(readFileSync(file, 'utf8')), baseDir: dirname(resolve(file)), warnings: [] }
+  if (ext === '.vproj') return { project: readJson(file), baseDir: dirname(resolve(file)), warnings: [] }
   return loadRecipe(file, opts)
 }
 
@@ -180,17 +199,16 @@ const buildEnv = (jobId: string) => ({ tmpDir: jobsDir(), fontsDir: fontsDir(), 
 
 async function renderFrames(p: Project, outputId: string, times: number[], dir: string, prefix: string): Promise<string[]> {
   mkdirSync(dir, { recursive: true })
-  const files: string[] = []
   // usa el vídeo estabilizado si ya está en caché (no lanza Gyroflow para un fotograma)
   const prep = await prepareSources(structuredClone(p), { cachedOnly: true })
-  for (const t of times) {
-    const f = join(dir, `${prefix}_${outputId}_${t.toFixed(2).replace('.', '_')}.png`)
-    const b = buildFrame(p, outputId, t, f, { ...buildEnv(`frame_${Date.now()}`), sources: { video: prep.video } })
+  const files = times.map((t) => join(dir, `${prefix}_${outputId}_${t.toFixed(2).replace('.', '_')}.png`))
+  await parallel(times, 3, async (t, i) => {
+    const b = buildFrame(p, outputId, t, files[i], { ...buildEnv(`frame_${process.pid}_${Date.now()}_${i}`), sources: { video: prep.video } })
     for (const sf of b.files) writeFileSync(sf.path, sf.content, 'utf8')
     const r = await run('ffmpeg', b.args)
+    for (const sf of b.files) rmSync(sf.path, { force: true })
     if (r.code !== 0) throw new Error(`fotograma t=${t}: ${r.stderr.split('\n').filter((l) => /error|invalid/i.test(l)).slice(-3).join(' ')}`)
-    files.push(f)
-  }
+  })
   return files
 }
 
@@ -207,6 +225,11 @@ async function tileImages(files: string[], times: number[], outFile: string, col
   const graph = parts.join(';') + ';' + files.map((_, i) => `[t${i}]`).join('') + `concat=n=${files.length}:v=1:a=0,tile=${cols}x${rows}:padding=4:margin=4[o]`
   const r = await run('ffmpeg', ['-hide_banner', '-y', '-v', 'error', ...inputs, '-filter_complex', graph, '-map', '[o]', '-frames:v', '1', '-q:v', '3', outFile])
   if (r.code !== 0) throw new Error('hoja de contactos: ' + r.stderr.slice(-600))
+}
+
+function timeArg(s: string): number {
+  const errs: string[] = []
+  return parseTime(s.trim(), 'tiempo', errs) ?? fail(errs[0])
 }
 
 function spread(from: number, to: number, n: number): number[] {
@@ -298,15 +321,17 @@ async function main() {
       const times = a.kind === 'image' ? [0] : spread(from, to, n)
       const dir = join(jobsDir(), `look_${Date.now()}`)
       mkdirSync(dir, { recursive: true })
-      const frames: string[] = []
-      for (const [i, t] of times.entries()) {
-        const f = join(dir, `f${i}.jpg`)
+      const shots = times.map((t, i) => ({ t, f: join(dir, `f${i}.jpg`), ok: false }))
+      await parallel(shots, 4, async (x) => {
         const vf = a.is360 ? 'v360=input=e:output=flat:h_fov=100:v_fov=70:w=640:h=448,' : ''
-        const r = await run('ffmpeg', ['-hide_banner', '-v', 'error', '-y', '-ss', String(t), '-i', a.raw360 ? a.raw360.files[0] : a.path, '-frames:v', '1', '-vf', `${vf}scale=640:-2`, '-q:v', '4', f])
-        if (r.code === 0) frames.push(f)
-      }
+        const r = await run('ffmpeg', ['-hide_banner', '-v', 'error', '-y', '-ss', String(x.t), '-i', a.raw360 ? a.raw360.files[0] : a.path, '-frames:v', '1', '-vf', `${vf}scale=640:-2`, '-q:v', '4', x.f])
+        x.ok = r.code === 0 && existsSync(x.f)
+      })
+      const good = shots.filter((x) => x.ok) // si un fotograma falla, los demás conservan su tiempo
+      if (!good.length) fail('no se pudo leer ningún fotograma del vídeo')
       const outFile = resolve(flag('out') ?? join(dirname(resolve(file)), `${basename(file, extname(file))}_hoja.jpg`))
-      await tileImages(frames, times.slice(0, frames.length), outFile, Math.min(num('cols', 4), frames.length), num('width', 360))
+      await tileImages(good.map((x) => x.f), good.map((x) => x.t), outFile, Math.min(num('cols', 4), good.length), num('width', 360))
+      rmSync(dir, { recursive: true, force: true })
       return out({ sheet: outFile, times }, `Hoja: ${outFile}\nTiempos: ${times.join(', ')}`)
     }
 
@@ -315,7 +340,7 @@ async function main() {
       const from = flags.from !== undefined ? num('from', 0) : undefined
       const to = flags.to !== undefined ? num('to', 0) : undefined
       const isProj = /\.vproj$/i.test(file)
-      const p = isProj ? (JSON.parse(readFileSync(resolve(file), 'utf8')) as Project) : await singleClipProject(file, from, to)
+      const p = isProj ? (readJson(resolve(file)) as Project) : await singleClipProject(file, from, to)
       const off = isProj ? 0 : (from ?? 0)
       const cues = (await transcribe(p, null, flag('lang', 'es')!, progress('transcripción'))).map((c) => ({
         start: c.start + off,
@@ -383,7 +408,7 @@ async function main() {
       const o = flag('output', p.outputs[0].id)!
       if (!p.outputs.some((x) => x.id === o)) fail(`salida "${o}" no está en el proyecto (${p.outputs.map((x) => x.id).join(', ')})`)
       const dur = projectDuration(p)
-      const times = flag('t') ? flag('t')!.split(',').map(Number) : spread(0, dur, num('n', 6))
+      const times = flag('t') ? flag('t')!.split(',').map(timeArg) : spread(0, dur, num('n', 6))
       const dir = resolve(flag('dir') ?? join(L.baseDir, 'frames'))
       const files = await renderFrames(p, o, times, dir, basename(pos[0], extname(pos[0])))
       let sheet: string | undefined
@@ -398,6 +423,7 @@ async function main() {
       const L = await load(pos[0], { transcribe: !flags['no-subs'] })
       const p = L.project
       for (const w of L.warnings) log('aviso: ' + w)
+      cleanTemp()
       const env = await checkEnv()
       setJobsNvenc(env.nvenc)
       if (!env.nvenc) log(`GPU no disponible, se codifica por CPU (${env.nvencError.slice(0, 120)})`)
@@ -406,7 +432,8 @@ async function main() {
       const dir = resolve(flag('dir') ?? (ex.dir ? resolve(L.baseDir, ex.dir) : join(L.baseDir, 'export')))
       mkdirSync(dir, { recursive: true })
       const base = (flag('name') ?? ex.name ?? p.name).replace(/[\\/:*?"<>|]/g, '_')
-      const range = flag('range')?.split('-').map(Number)
+      const range = flag('range')?.split('-').map(timeArg)
+      if (range && (range.length !== 2 || range[1] <= range[0])) fail('--range: usa inicio-fin, p. ej. --range 5-12.5')
       const results = []
       for (const oid of outs) {
         const o = p.outputs.find((x) => x.id === oid)

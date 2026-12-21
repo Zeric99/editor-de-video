@@ -11,7 +11,13 @@ interface MediaEl {
   el: HTMLVideoElement | HTMLAudioElement
   clipId: string
   lastSeek: number
+  used: number // última vez que hizo falta
 }
+
+/** Vídeos que se conservan abiertos aunque el cabezal ya no esté cerca (cada uno ocupa un decodificador). */
+const KEEP = 6
+/** Cuánto se mantiene la imagen anterior mientras un vídeo carga o busca, en vez de un destello negro. */
+const HOLD_MS = 1000
 
 export class Compositor {
   canvas: HTMLCanvasElement
@@ -26,6 +32,9 @@ export class Compositor {
   W = 0
   H = 0
   k = 1
+  private zoomed: { from: Project; to: Project } | null = null
+  private holdSince = 0
+  private holdTimer = 0
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas
@@ -39,6 +48,7 @@ export class Compositor {
     const W = Math.max(2, Math.round(o.width * this.k))
     const H = Math.max(2, Math.round(o.height * this.k))
     if (W !== this.W || H !== this.H) {
+      this.holdSince = -HOLD_MS // al cambiar de tamaño el lienzo se borra: no hay imagen que mantener
       this.W = W
       this.H = H
       for (const c of [this.canvas, this.layerA, this.layerB]) {
@@ -91,8 +101,9 @@ export class Compositor {
         el.playsInline = true
         el.addEventListener('seeked', () => this.onNeedRedraw())
         el.addEventListener('loadeddata', () => this.onNeedRedraw())
+        el.addEventListener('error', () => this.onNeedRedraw())
       }
-      m = { el, clipId: c.id, lastSeek: 0 }
+      m = { el, clipId: c.id, lastSeek: 0, used: 0 }
       this.media.set(c.id, m)
     }
     return m
@@ -111,6 +122,7 @@ export class Compositor {
         if (!near) continue
         seen.add(c.id)
         const m = this.mediaFor(c, a)
+        m.used = performance.now()
         const el = m.el
         const active = t >= c.start && t < end
         const target = c.in + (Math.max(0, t - c.start)) * c.speed
@@ -124,12 +136,11 @@ export class Compositor {
         el.muted = track.muted || c.audio.muted || !a.hasAudio
         el.playbackRate = Math.max(0.0625, Math.min(16, c.speed))
         if (active && playing) {
-          if (el.paused) {
-            el.currentTime = target
-            void el.play().catch(() => {})
-          } else if (Math.abs(el.currentTime - target) > 0.3) {
-            el.currentTime = target
-          }
+          // buscar vacía el decodificador (parón visible): solo si de verdad está fuera de sitio. Antes de cada corte el
+          // clip siguiente ya está colocado en su inicio, así que arranca sin buscar.
+          const off = Math.abs(el.currentTime - target)
+          if (off > (el.paused ? 0.06 : 0.25) && !el.seeking) el.currentTime = target
+          if (el.paused) void el.play().catch(() => {})
         } else {
           if (!el.paused) el.pause()
           const want = active ? target : c.in
@@ -140,24 +151,51 @@ export class Compositor {
         }
       }
     }
-    for (const [id, m] of this.media) {
-      if (!seen.has(id)) {
-        m.el.pause()
-        if (!p.tracks.some((tr) => tr.clips.some((c) => c.id === id))) {
-          m.el.removeAttribute('src')
-          m.el.load()
-          this.media.delete(id)
-        }
+    const idle = [...this.media].filter(([id]) => !seen.has(id)).sort((x, y) => y[1].used - x[1].used)
+    idle.forEach(([id, m], i) => {
+      m.el.pause()
+      if (i >= KEEP || !p.tracks.some((tr) => tr.clips.some((c) => c.id === id))) {
+        m.el.removeAttribute('src')
+        m.el.load()
+        this.media.delete(id)
       }
-    }
+    })
   }
 
   stopAll() {
     for (const m of this.media.values()) m.el.pause()
   }
 
+  /** Proyecto con el zoom automático aplicado (se recalcula solo si el proyecto cambia). */
+  private withZoom(p: Project): Project {
+    if (this.zoomed?.from !== p) this.zoomed = { from: p, to: withAutoZoom(p) }
+    return this.zoomed.to
+  }
+
+  /** ¿Algún vídeo que toca dibujar todavía no tiene imagen? (cargando o buscando) */
+  private waiting(p: Project, t: number): boolean {
+    for (const track of p.tracks) {
+      if (track.kind !== 'video' || track.hidden) continue
+      for (const c of track.clips) {
+        if (c.kind !== 'media' || t < c.start || t >= clipEnd(c)) continue
+        const el = this.media.get(c.id)?.el
+        if (el instanceof HTMLVideoElement && el.readyState < 2 && !el.error) return true
+      }
+    }
+    return false
+  }
+
   draw(p: Project, t: number) {
-    p = withAutoZoom(p)
+    p = this.withZoom(p)
+    if (this.waiting(p, t)) {
+      const now = performance.now()
+      if (!this.holdSince) this.holdSince = now
+      if (now - this.holdSince < HOLD_MS) {
+        clearTimeout(this.holdTimer)
+        this.holdTimer = window.setTimeout(() => this.onNeedRedraw(), HOLD_MS)
+        return
+      }
+    } else this.holdSince = 0
     const { ctx, W, H } = this
     ctx.globalAlpha = 1
     ctx.globalCompositeOperation = 'source-over'
@@ -286,7 +324,7 @@ export class Compositor {
 
   /** Rectángulo (en píxeles de preview) que ocupa un clip, para el gizmo de transformación. */
   clipRect(p: Project, c: Clip, tl: number) {
-    p = withAutoZoom(p)
+    p = this.withZoom(p)
     c = p.tracks.flatMap((t) => t.clips).find((x) => x.id === c.id) ?? c
     const a = p.assets.find((x) => x.id === c.assetId)
     if (!a || a.kind === 'audio') return null

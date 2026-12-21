@@ -165,6 +165,10 @@ export interface Asset {
   fps: number
   hasAudio: boolean
   vcodec?: string
+  /** Segundos con imagen, si el vídeo dura bastante menos que el archivo (audio más largo). */
+  videoDuration?: number
+  /** Color de la fuente cuando no es el estándar HD (BT.709): hay que convertirlo para que no salga lavado o virado. */
+  color?: 'bt601' | 'hlg' | 'pq'
   is360: boolean
   /** Crudo Insta360 de doble ojo de pez: se cose al vuelo. */
   raw360?: { files: string[]; dualStream: boolean; fov: number; swap: boolean }

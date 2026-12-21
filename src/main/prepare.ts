@@ -3,12 +3,12 @@
 // - Estabilización con giroscopio: Gyroflow renderiza una copia estabilizada del vídeo -> MP4 en caché.
 // El builder recibe estos archivos como `env.sources` y los usa en lugar del original. Todo se guarda en caché
 // (clave = archivo + tamaño + fecha + ajustes), así que la segunda exportación no repite el trabajo.
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import type { Asset, Clip, Project } from '../shared/types'
 import type { SourceOverride } from '../shared/builder'
-import { run } from './ffmpeg'
+import { run, type Signal } from './ffmpeg'
 import { cacheDir, deepFilterBin, gyroflowBin, jobsDir } from './paths'
 
 export interface Prepared {
@@ -21,7 +21,7 @@ export interface PrepareOpts {
   /** Solo usar lo que ya esté en caché (para fotogramas sueltos: no lanza trabajos largos). */
   cachedOnly?: boolean
   onLog?: (msg: string) => void
-  signal?: { child?: import('node:child_process').ChildProcess; cancelled?: boolean }
+  signal?: Signal
 }
 
 const hash = (...parts: (string | number)[]) => createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16)
@@ -112,12 +112,14 @@ async function cleanAudio(p: Project, opts: PrepareOpts, res: Prepared) {
     const raw = join(dir, 'voz.wav')
     try {
       // mono a 48 kHz: lo que pide DeepFilterNet; la voz no pierde nada y va el doble de rápido
-      const ex = await run('ffmpeg', ['-hide_banner', '-v', 'error', '-y', '-ss', String(j.from), '-t', String(j.to - j.from), '-i', j.src, '-vn', '-map', '0:a:0', '-ac', '1', '-ar', '48000', '-c:a', 'pcm_s16le', raw])
+      const ex = await run('ffmpeg', ['-hide_banner', '-v', 'error', '-y', '-ss', String(j.from), '-t', String(j.to - j.from), '-i', j.src, '-vn', '-map', '0:a:0', '-ac', '1', '-ar', '48000', '-c:a', 'pcm_s16le', raw], { signal: opts.signal })
       if (ex.code !== 0) throw new Error(ex.stderr.slice(-400))
       const r = await run(bin, ['-D', '-a', String(cleanAttenuation(j.strength)), '-o', join(dir, 'out'), raw], { signal: opts.signal })
       const out = join(dir, 'out', 'voz.wav')
       if (r.code !== 0 || !existsSync(out)) throw new Error((r.stderr || r.stdout).slice(-400))
-      renameSync(out, j.file)
+      // primero al disco de la caché: %TEMP% puede estar en otro y ahí rename no funciona
+      copyFileSync(out, `${j.file}.tmp`)
+      renameSync(`${j.file}.tmp`, j.file)
     } catch (e) {
       if (opts.signal?.cancelled) return
       for (const c of j.clips) delete res.audio[c.id]
@@ -129,10 +131,10 @@ async function cleanAudio(p: Project, opts: PrepareOpts, res: Prepared) {
 }
 
 /** ¿El archivo trae datos de movimiento (giroscopio) que Gyroflow sepa leer? */
-async function hasMotionData(bin: string, src: string): Promise<boolean> {
+async function hasMotionData(bin: string, src: string, signal?: Signal): Promise<boolean> {
   const f = join(jobsDir(), `gyrometa_${hash(src, Date.now())}.json`)
   try {
-    await run(bin, [src, '--export-metadata', `2:${f.replace(/\\/g, '/')}`])
+    await run(bin, [src, '--export-metadata', `2:${f.replace(/\\/g, '/')}`], { signal })
     if (!existsSync(f)) return false
     const m = JSON.parse(readFileSync(f, 'utf8'))
     return !!(m.detected_source || m.raw_imu?.length || Object.keys(m.quaternions ?? {}).length)
@@ -173,7 +175,7 @@ async function stabilize(p: Project, opts: PrepareOpts, res: Prepared) {
     const file = join(sub('estabilizado'), `${hash(sig(g.a.path), g.smooth, 'gf1')}.mp4`)
     if (!existsSync(file)) {
       if (opts.cachedOnly) continue
-      const motion = await hasMotionData(bin, g.a.path)
+      const motion = await hasMotionData(bin, g.a.path, opts.signal)
       opts.onLog?.(motion
         ? `Estabilizando "${g.a.name}" con los datos del giroscopio (Gyroflow)...`
         : `"${g.a.name}" no trae datos de giroscopio: Gyroflow mide el movimiento con la imagen (más lento)...`)
@@ -185,7 +187,7 @@ async function stabilize(p: Project, opts: PrepareOpts, res: Prepared) {
       const args = (gpu: boolean) => [g.a.path, '-f', '--preset', preset, '-p', out(gpu), ...(motion ? [] : ['--optical-correction', '100'])]
       let r = await run(bin, args(true), { signal: opts.signal })
       if ((r.code !== 0 || !existsSync(tmp)) && !opts.signal?.cancelled) r = await run(bin, args(false), { signal: opts.signal })
-      if (opts.signal?.cancelled) return
+      if (opts.signal?.cancelled) return rmSync(tmp, { force: true })
       if (r.code !== 0 || !existsSync(tmp)) {
         rmSync(tmp, { force: true })
         const why = (r.stderr + r.stdout).split('\n').filter((l) => /error|fail/i.test(l)).slice(-3).join(' ').replace(/\x1b\[[0-9;]*m/g, '')

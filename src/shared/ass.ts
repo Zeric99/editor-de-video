@@ -30,6 +30,14 @@ export interface Page {
 export function paginate(cues: Cue[], maxWords: number): Page[] {
   const pages: Page[] = []
   const all = cues.flatMap((c) => normalizeWords(c))
+  // Whisper da a veces la misma hora (o una anterior) a palabras seguidas: sin esto se dibujarían una encima de otra
+  for (let i = 1; i < all.length; i++) {
+    const w = all[i]
+    const prev = all[i - 1]
+    if (w.start < prev.start + 0.05) w.start = prev.start + 0.05
+    if (w.end < w.start + 0.05) w.end = w.start + 0.05
+    if (prev.end > w.start) prev.end = w.start
+  }
   let cur: Word[] = []
   const flush = (end?: number) => {
     if (!cur.length) return
@@ -107,10 +115,20 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 const dlg = (layer: number, a: number, b: number, style: string, text: string) =>
   `Dialogue: ${layer},${assTime(a)},${assTime(b)},${style},,0,0,0,,${text}`
 
+// La preview reconstruye el ASS en cada cambio del proyecto; con miles de palabras conviene no repetir los subtítulos si no cambian.
+let memo: { cues: Cue[]; style: SubtitleStyle; w: number; h: number; out: string[] } | null = null
+
 export function subtitleEvents(p: Project, o: Output): string[] {
-  const s = p.subtitles.style
   if (!p.subtitles.enabled || !p.subtitles.cues.length) return []
-  const k = fontScale(o)
+  const { cues, style } = p.subtitles
+  if (memo && memo.cues === cues && memo.style === style && memo.w === o.width && memo.h === o.height) return memo.out
+  const out = makeSubtitleEvents(p, o)
+  memo = { cues, style, w: o.width, h: o.height, out }
+  return out
+}
+
+function makeSubtitleEvents(p: Project, o: Output): string[] {
+  const s = p.subtitles.style
   const x = Math.round(o.width / 2)
   const y = Math.round(o.height * (1 - s.posY))
   const pos = `\\an5\\pos(${x},${y})`
@@ -158,7 +176,6 @@ export function subtitleEvents(p: Project, o: Output): string[] {
       }
     }
   }
-  void k
   return out
 }
 
@@ -242,8 +259,13 @@ export function srtTime(s: number) {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')},${String(ms % 1000).padStart(3, '0')}`
 }
 
-export function buildSrt(p: Project): string {
-  const pages = paginate(p.subtitles.cues, Math.max(p.subtitles.style.maxWords, 6))
+export function buildSrt(p: Project, range?: { start: number; end: number }): string {
+  let pages = paginate(p.subtitles.cues, Math.max(p.subtitles.style.maxWords, 6))
+  if (range) {
+    pages = pages
+      .filter((g) => g.end > range.start && g.start < range.end)
+      .map((g) => ({ ...g, start: Math.max(0, g.start - range.start), end: Math.min(range.end, g.end) - range.start }))
+  }
   return pages.map((pg, i) => `${i + 1}\n${srtTime(pg.start)} --> ${srtTime(pg.end)}\n${pg.words.map((w) => w.text).join(' ')}\n`).join('\n')
 }
 

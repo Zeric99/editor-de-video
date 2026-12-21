@@ -38,6 +38,8 @@ interface State {
   kfTarget: string | null
 
   commit: (fn: (d: Project) => void) => void
+  /** Los commits hechos dentro de `fn` con la misma clave y seguidos (teclear, selector de color, rueda) son un solo paso de deshacer. */
+  merging: (key: string, fn: () => void) => void
   /** Igual que commit, pero si hay un gesto en curso (arrastre) no crea entrada de historial. */
   edit: (fn: (d: Project) => void) => void
   beginGesture: () => void
@@ -55,6 +57,9 @@ interface State {
 }
 
 const MAX_HISTORY = 200
+const MERGE_MS = 1500
+let mergeKey: string | null = null
+let last: { key: string | null; at: number } = { key: null, at: 0 }
 let toastId = 1
 
 // Actualizaciones de medios (proxy listo, error...) que llegan antes de que el medio esté en el proyecto.
@@ -100,7 +105,19 @@ export const useStore = create<State>((set, get) => ({
     const { project, past } = get()
     const next = applyPending(produce(project, fn))
     if (next === project) return
+    const now = performance.now()
+    const same = mergeKey !== null && last.key === mergeKey && now - last.at < MERGE_MS && past.length > 0
+    last = { key: mergeKey, at: now }
+    if (same) return set({ project: next, future: [], dirty: true })
     set({ project: next, past: [...past.slice(-MAX_HISTORY), project], future: [], dirty: true })
+  },
+  merging: (key, fn) => {
+    mergeKey = key
+    try {
+      fn()
+    } finally {
+      mergeKey = null
+    }
   },
   edit: (fn) => (get().gestureBase ? get().live(fn) : get().commit(fn)),
   beginGesture: () => set({ gestureBase: get().project }),
@@ -114,16 +131,18 @@ export const useStore = create<State>((set, get) => ({
     set({ gestureBase: null })
   },
   undo: () => {
-    const { past, project, future } = get()
-    if (!past.length) return
+    const { past, project, future, gestureBase } = get()
+    if (!past.length || gestureBase) return
+    last.key = null
     set({ project: past[past.length - 1], past: past.slice(0, -1), future: [project, ...future], dirty: true })
   },
   redo: () => {
-    const { past, project, future } = get()
-    if (!future.length) return
+    const { past, project, future, gestureBase } = get()
+    if (!future.length || gestureBase) return
+    last.key = null
     set({ project: future[0], future: future.slice(1), past: [...past, project], dirty: true })
   },
-  setProject: (p, path = null) => set({ project: p, past: [], future: [], filePath: path, dirty: false, selection: [], time: 0 }),
+  setProject: (p, path = null) => set({ project: p, past: [], future: [], filePath: path, dirty: false, selection: [], time: 0, playing: false, gestureBase: null }),
   select: (ids) => set({ selection: ids }),
   setTime: (t) => set({ time: Math.max(0, t) }),
   setPlaying: (b) => set({ playing: b }),
@@ -148,7 +167,8 @@ export const useStore = create<State>((set, get) => ({
         const i = d.assets.findIndex((x) => x.id === a.id)
         if (i >= 0) d.assets[i] = { ...d.assets[i], ...a }
       })
-    set({ project: next, past: get().past.map(fix), future: get().future.map(fix) })
+    const { past, future, gestureBase } = get()
+    set({ project: next, past: past.map(fix), future: future.map(fix), gestureBase: gestureBase && fix(gestureBase) })
   },
   set: (s) => set(s)
 }))

@@ -10,24 +10,36 @@ import { Preview } from './components/Preview'
 import { Inspector } from './components/Inspector'
 import { Timeline } from './components/Timeline'
 import { ExportDialog } from './components/ExportDialog'
-import { deleteClips, findClip, freeSpot, projectEnd, sortClips, splitClip } from './ops'
+import { deleteClips, findClip, fixTransitions, freeSpot, projectEnd, sortClips, splitAtPlayhead, trimStart } from './ops'
 
 let clipboard: { clip: Clip; trackId: string }[] = []
 
+/** ¿La tecla es para el campo que tiene el foco? (en deslizadores, solo las que los mueven) */
 function isTyping(e: KeyboardEvent) {
   const t = e.target as HTMLElement
-  return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)
+  if (!t?.tagName) return false
+  if (t.tagName === 'INPUT' && ['range', 'color', 'checkbox'].includes((t as HTMLInputElement).type)) return /^(Arrow|Home|End|Page)/.test(e.key)
+  return t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable
 }
 
 function onKey(e: KeyboardEvent) {
-  if (isTyping(e)) return
   const s = getState()
   const ctrl = e.ctrlKey || e.metaKey
   const k = e.key.toLowerCase()
+  if (ctrl && k === 's') {
+    e.preventDefault()
+    ;(document.activeElement as HTMLElement | null)?.blur?.() // confirma lo que se esté escribiendo
+    void saveProject(e.shiftKey)
+    return
+  }
+  if (s.showExport) {
+    if (e.key === 'Escape') s.set({ showExport: false })
+    return
+  }
+  if (isTyping(e)) return
   const fps = s.project.fps
   if (ctrl && k === 'z' && !e.shiftKey) { e.preventDefault(); s.undo(); return }
   if ((ctrl && k === 'y') || (ctrl && e.shiftKey && k === 'z')) { e.preventDefault(); s.redo(); return }
-  if (ctrl && k === 's') { e.preventDefault(); void saveProject(e.shiftKey); return }
   if (ctrl && k === 'o') { e.preventDefault(); void openProject(); return }
   if (ctrl && k === 'e') { e.preventDefault(); s.set({ showExport: true }); return }
   if (ctrl && k === 'i') { e.preventDefault(); void api.openDialog({ title: 'Importar', filters: MEDIA_FILTERS, multi: true }).then(importPaths); return }
@@ -97,11 +109,7 @@ function onKey(e: KeyboardEvent) {
       break
     default:
       if (k === 's') {
-        const t = s.time
-        s.commit((p) => {
-          const targets = s.selection.length ? s.selection : p.tracks.filter((tr) => !tr.locked).flatMap((tr) => tr.clips.filter((c) => t > c.start && t < clipEnd(c)).map((c) => c.id))
-          for (const id of targets) splitClip(p, id, t)
-        })
+        splitAtPlayhead()
       } else if (k === 'k') s.setPlaying(false)
       else if (k === 'l') s.setPlaying(true)
       else if (k === 'j') { s.setPlaying(false); s.setTime(s.time - 1) }
@@ -115,10 +123,8 @@ function onKey(e: KeyboardEvent) {
           const c = f.clip
           if (s.time <= c.start || s.time >= clipEnd(c)) return
           if (k === 'o') c.out = c.in + (s.time - c.start) * c.speed
-          else {
-            c.in = c.in + (s.time - c.start) * c.speed
-            c.start = s.time
-          }
+          else trimStart(c, s.time, c.kind === 'text' || p.assets.find((a) => a.id === c.assetId)?.kind === 'image')
+          fixTransitions(f.track)
         })
       }
   }
@@ -137,7 +143,12 @@ export function App() {
     const openExternal = (f: { path: string; data: string }, ask: boolean) => {
       const s = getState()
       if (ask && s.dirty && !confirm(`Se va a abrir ${f.path}. Hay cambios sin guardar. ¿Continuar?`)) return
-      const p = JSON.parse(f.data)
+      let p: any
+      try {
+        p = JSON.parse(f.data)
+      } catch (e) {
+        return s.toast(`No se pudo abrir ${f.path}: ${(e as Error).message}`, 'error')
+      }
       s.setProject(p, f.path)
       void refreshAssets(p.assets ?? [])
     }
@@ -151,6 +162,7 @@ export function App() {
         const hasContent = p.tracks?.some((t: any) => t.clips?.length) || p.assets?.length
         if (hasContent && confirm('Hay un proyecto guardado automáticamente de la última sesión. ¿Recuperarlo?')) {
           getState().setProject(p, null)
+          getState().set({ dirty: true }) // sigue sin guardar
           void refreshAssets(p.assets ?? [])
         }
       } catch {
@@ -197,19 +209,24 @@ export function App() {
         if (s.dirty && s.project.tracks.some((t) => t.clips.length)) {
           if (!confirm('Hay cambios sin guardar. ¿Salir igualmente? (queda una copia de autoguardado)')) return
         }
-        await api.autosave(JSON.stringify(s.project))
+        // guardado = nada que recuperar; si no, queda la copia para la próxima vez
+        await api.autosave(s.dirty ? JSON.stringify(s.project) : null)
         void api.closeNow()
       })
     ]
-    window.addEventListener('keydown', onKey)
+    // en captura: así Ctrl+S funciona también mientras se escribe
+    window.addEventListener('keydown', onKey, true)
+    let copied: unknown = null
     const autosave = setInterval(() => {
       const s = getState()
-      if (s.dirty) void api.autosave(JSON.stringify(s.project))
+      if (!s.dirty || s.project === copied) return
+      copied = s.project
+      void api.autosave(JSON.stringify(s.project))
     }, 30000)
     return () => {
       offs.forEach((o) => o())
       unsubWatch()
-      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keydown', onKey, true)
       clearInterval(autosave)
     }
   }, [])

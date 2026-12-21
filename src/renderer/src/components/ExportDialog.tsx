@@ -29,16 +29,19 @@ export function ExportDialog() {
 
   const start = async () => {
     if (!folder) return getState().toast('Elige una carpeta de destino', 'error')
+    const name = base.trim().replace(/[\\/:*?"<>|]/g, '_') || 'video'
     const reqs: ExportRequest[] = []
     for (const o of project.outputs) {
       if (!sel[o.id]) continue
-      const pr = EXPORT_PRESETS.find((p) => p.id === presets[o.id])!
-      const file = `${folder.replace(/[\\/]+$/, '')}\\${base}_${o.id}${pr.id !== 'social' ? '_' + pr.id : ''}.${pr.container}`
+      const pr = EXPORT_PRESETS.find((p) => p.id === presets[o.id]) ?? EXPORT_PRESETS[0]
+      const file = `${folder.replace(/[\\/]+$/, '')}\\${name}_${o.id}${pr.id !== 'social' ? '_' + pr.id : ''}.${pr.container}`
       reqs.push({ outputId: o.id, presetId: pr.id, fps, file, burnSubtitles: burn, sidecarSrt: srt, normalizeAudio: norm, inject360: o.kind === '360' })
     }
     if (!reqs.length) return getState().toast('Marca al menos un formato', 'error')
+    const old = (await Promise.all(reqs.map(async (r) => ((await api.exists(r.file)) ? r.file : '')))).filter(Boolean)
+    if (old.length && !confirm(`Ya existe${old.length > 1 ? 'n' : ''}:\n${old.join('\n')}\n\n¿Sustituir?`)) return
     const infos = await api.exportStart(getState().project, reqs)
-    getState().set({ jobs: [...getState().jobs.filter((j) => !infos.some((i) => i.id === j.id)), ...infos] })
+    getState().set({ jobs: [...getState().jobs, ...infos.filter((i) => !getState().jobs.some((j) => j.id === i.id))] })
   }
 
   return (

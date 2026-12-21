@@ -17,7 +17,8 @@ Además, **una IA puede editar por ti**: el editor tiene una línea de comandos 
 - **Cortar al ritmo de la música**: detecta el tempo y ajusta los cortes a los golpes.
 - **Auto-reencuadre** siguiendo la cara para pasar un vídeo horizontal a vertical.
 - **360**: reencuadrar a vídeo plano con movimientos de cámara, planeta pequeño, o exportar 360 nativo para YouTube.
-- Exporta H.264, HEVC, ProRes, AV1, WebM y GIF. Usa la GPU NVIDIA si puede.
+- Exporta H.264, HEVC, ProRes, AV1, WebM y GIF. Usa la GPU NVIDIA si puede; si no, reparte el vídeo en tramos entre los núcleos del procesador.
+- Los vídeos HDR del móvil (HLG y HDR10) se convierten a color normal (SDR), y las fotos giradas se importan derechas.
 
 ## Instalar (Windows 10/11)
 
@@ -62,7 +63,7 @@ Luego pídele cosas normales: *«quítale los silencios a este vídeo, ponle sub
 6. Formatos (arriba, TikTok/YouTube): cambia de formato para ver cómo queda en cada uno.
    - En el inspector, **Encuadre → "Propio"** encuadra ese clip distinto solo en ese formato.
    - **Herramientas → Auto-reencuadre** sigue la cara automáticamente.
-7. **Exportar**: marca los formatos y elige la calidad. Puedes cerrar el diálogo y seguir editando mientras exporta.
+7. **Exportar**: marca los formatos y elige la calidad. Puedes cerrar el diálogo y seguir editando mientras exporta. Si cancelas o falla, el vídeo que ya tenías con ese nombre no se toca.
 
 ## Herramientas rápidas
 
@@ -165,13 +166,14 @@ npm test
 npm run e2e
 ```
 
-`npm test` comprueba el motor de exportación y la proyección 360 contra FFmpeg. `npm run e2e` abre la app y hace un recorrido completo:
+`npm test` comprueba el motor de exportación, la proyección 360, las operaciones de edición, la importación y la CLI. `npm run e2e` abre la app compilada (`npm run build`) y hace un recorrido completo:
 
 - importar;
 - montar;
 - transcribir;
 - capturas;
-- exportar.
+- exportar;
+- usar la interfaz con ratón y teclado: escribir, atajos, recortar, arrastrar y reproducir (solo esta parte: `npm run e2e -- ui`).
 
 Las capturas y los vídeos quedan en `%TEMP%\editor-video-tests\e2e`.
 

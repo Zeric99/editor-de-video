@@ -1,7 +1,7 @@
 // Prueba la CLI compilada de punta a punta (sondeo, receta, fotogramas, exportación, errores).
 import { describe, it, expect, beforeAll } from 'vitest'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -84,6 +84,30 @@ describe('cli', () => {
     expect(p.streams[0].height).toBe(1920)
     expect(Number(p.format.duration)).toBeCloseTo(2, 0)
   }, 180000)
+
+  it('BOM, tiempos "m:ss" con cutSilences y música en bucle', () => {
+    writeFileSync(join(DIR, 'bom.json'), '\uFEFF' + JSON.stringify({
+      outputs: ['vertical'],
+      clips: [{ src: 'h.mp4', in: '0:01', out: '0:03', cutSilences: true, fadeOut: 0.3 }],
+      audio: [{ src: 'drums.wav', in: 0, out: 0.8, loop: true, fadeOut: 0.2 }]
+    }))
+    const r = cli('build', 'bom.json', '--json')
+    expect(r.code, r.err).toBe(0)
+    const j = r.json()
+    expect(j.segments[0].in).toBeGreaterThanOrEqual(1)
+    expect(j.segments[j.segments.length - 1].out).toBeLessThanOrEqual(3)
+    const p = JSON.parse(readFileSync(j.project, 'utf8'))
+    const fades = p.tracks.filter((t: any) => t.kind === 'audio').flatMap((t: any) => t.clips).map((c: any) => c.audio.fadeOut)
+    expect(fades.length).toBeGreaterThan(1)
+    expect(fades.filter((x: number) => x > 0)).toEqual([0.2])
+  })
+
+  it('música que empieza después de acabar el archivo: error, no bucle infinito', () => {
+    writeFileSync(join(DIR, 'bucle.json'), JSON.stringify({ clips: [{ src: 'h.mp4', out: 2 }], audio: [{ src: 'drums.wav', in: 999, loop: true }] }))
+    const r = cli('build', 'bucle.json')
+    expect(r.code).toBe(1)
+    expect(r.err).toMatch(/audio\[0\]: el tramo/)
+  })
 
   it('receta con errores: código 1 y mensaje útil', () => {
     writeFileSync(join(DIR, 'mala.json'), JSON.stringify({ clips: [{ src: 'h.mp4', transition: 'zas' }, { src: 'falta.mp4' }] }))
